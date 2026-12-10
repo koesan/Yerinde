@@ -1,0 +1,23 @@
+{
+  "name": "oda3d-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "add-room": "node scripts/add-room.mjs"
+  },
+  "dependencies": {
+    "@google/model-viewer": "^4.4.0",
+    "@sparkjsdev/spark": "2.4.0",
+    "fflate": "^0.8.4",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  }
+}

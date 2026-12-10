@@ -1,0 +1,45 @@
+# Python / virtualenvs
+.venv/
+pipeline/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node / frontend
+node_modules/
+web/node_modules/
+web/dist/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS / IDE temp files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Legacy splat viewer rooms (keep index.json & synthetic test room)
+web/public/rooms/*
+!web/public/rooms/index.json
+!web/public/rooms/sentetik-test/
+
+# Runtime / upload / trash data
+data/trash/
+data/uploads/
+# large, reproducible room files (photos_hd = full-res copies; textures/splats are re-made by the server)
+data/photorooms/*/photos_hd/
+data/photorooms/*/room_tex.glb
+data/photorooms/*/room_fill.glb
+data/photorooms/*/room.splat
+data/photorooms/.rebuild-*
+.texture-failed
+.completion-failed
+
+# local test rooms built from public datasets (large, not ours to redistribute)
+data/photorooms/test-*/

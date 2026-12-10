@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Oda3D — Canlı AR</title>
+    <link rel="stylesheet" href="/src/ar/ar.css" />
+  </head>
+  <body>
+    <header>
+      <a href="/" class="back">‹ Odanda dene</a>
+      <h1 id="title">Ürün</h1>
+      <span id="price"></span>
+    </header>
+    <model-viewer id="mv" ar ar-modes="webxr scene-viewer quick-look" ar-scale="fixed" ar-placement="floor"
+      camera-controls touch-action="pan-y" shadow-intensity="1" shadow-softness="0.8" exposure="1"
+      environment-image="neutral" interaction-prompt="auto">
+      <button slot="ar-button" id="ar-btn">📱 Odamda gör (AR)</button>
+      <div slot="progress-bar"></div>
+    </model-viewer>
+    <section class="info">
+      <div id="dims"></div>
+      <p id="ar-hint" class="hint">AR, ARCore destekli Android telefonlarda (Chrome) ve iPhone/iPad'de (Safari) çalışır.
+        Bilgisayardaysan bu sayfayı telefonundan aç.</p>
+      <div id="others" class="others"></div>
+    </section>
+    <script type="module" src="/src/ar/ar.ts"></script>
+  </body>
+</html>

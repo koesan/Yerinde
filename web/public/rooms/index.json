@@ -1,0 +1,12 @@
+[
+  {
+    "id": "sentetik-test",
+    "name": "Synthetic test room",
+    "path": "rooms/sentetik-test/"
+  },
+  {
+    "id": "salon",
+    "name": "salon",
+    "path": "rooms/salon/"
+  }
+]
