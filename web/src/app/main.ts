@@ -3,7 +3,7 @@ import {
   MAX_UPLOAD_FILES, type Product, type ProductJob, type Room, type ServerRoom, deleteProduct, deleteServerRoom,
   getProviders, has3dRoom, jobStatus, listServerRooms, loadCatalog, loadRoomFromServer, loadRoomFromZip,
   loadServerProducts, patchProduct, productFromUrl, productJob, regenerateProduct, saveProviderKeys, serverAvailable,
-  uploadRoom,
+  uploadRoom, type SegOption, editJob, removeObject, segmentObject, undoEdit,
 } from "./data";
 import { hydrateIcons, icon } from "./icons";
 import { type Placed, Stage } from "./stage";
@@ -146,6 +146,7 @@ async function openRoom(room: Room) {
     renderRoomLists();
     if (!room.id.startsWith("srv:")) $("room-btn-name").textContent = room.meta.name ?? "Oda";
     renderInRoom();
+    syncUndoErase();
   } catch (e) {
     toast(`Oda açılamadı: ${(e as Error).message}`, 6000);
     console.error(e);
@@ -400,10 +401,15 @@ let category = "";
 let query = "";
 const cardEls = new Map<string, HTMLElement>();
 
+/** A link product is shown in the room only with its final model (shop GLB or generated 3D), never the
+ * quick cut-out stand-in. */
+const modelReady = (p: Product) => !p.source_url || p.stage === "retailer" || p.stage === "3d";
+const modelPending = (p: Product) => !modelReady(p) && (p.model_status === "running" || p.model_status === "queued");
+
 const stageBadge = (p: Product) =>
   p.stage === "retailer" || p.stage === "3d" ? `<span class="badge b3d">${icon("cube")}3D</span>`
   : p.model_status === "running" || p.model_status === "queued" ? '<span class="badge bproxy"><i class="dot"></i>3D hazırlanıyor</span>'
-  : '<span class="badge bproxy">Önizleme</span>';
+  : '<span class="badge bproxy">3D yok</span>';
 
 function renderCatalog() {
   const cats = [...new Set(catalog.map((p) => p.category))];
@@ -418,7 +424,7 @@ function renderCatalog() {
   if (!list.length) grid.innerHTML = `<div class="empty-cat">${q ? "Aramana uygun ürün bulunamadı." : "Bu kategoride ürün yok."}</div>`;
   for (const p of list) {
     const card = document.createElement("div");
-    card.className = "pcard";
+    card.className = "pcard" + (modelPending(p) ? " pending" : "");
     card.tabIndex = 0;
     card.setAttribute("role", "button");
     card.setAttribute("aria-label", `${p.name}, odaya ekle`);
@@ -426,7 +432,7 @@ function renderCatalog() {
       <div class="pcard-img"><img alt="" loading="lazy"><span class="ph"></span>
         ${p.source === "url" ? `<span class="pcard-badge">${stageBadge(p)}</span>` : ""}
         <button class="pcard-more" title="Ürün bilgisi" aria-label="Ürün bilgisi">${icon("info")}</button>
-        <span class="pcard-add">${icon("plus")}Odaya ekle</span></div>
+        <span class="pcard-add">${modelPending(p) ? "3D hazırlanıyor…" : modelReady(p) ? `${icon("plus")}Odaya ekle` : "Bilgi ve seçenekler"}</span></div>
       <div class="pcard-body">
         <span class="pcard-name" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
         <span class="pcard-dims">${p.custom ? "Kendi modelin" : `${cm(p.size_m[0])} × ${cm(p.size_m[2])} × ${cm(p.size_m[1])} cm`}</span>
@@ -494,7 +500,12 @@ $("clear-layout").onclick = () => {
 
 const canHover = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
 
-async function addProduct(p: Product) {
+async function addProduct(p: Product, opts: { allowProxy?: boolean } = {}) {
+  if (!modelReady(p) && !opts.allowProxy) {
+    if (modelPending(p)) toast("Bu ürünün 3D modeli hazırlanıyor. Hazır olunca odaya kendiliğinden gelecek.", 5000);
+    else openProduct(p.id);  // the model could not be made: the product sheet offers retry / simple model
+    return;
+  }
   if (!stage.room) {
     toast("Önce bir oda aç ya da yeni oda oluştur.");
     return openUpload();
@@ -584,9 +595,9 @@ function renderJob(jid: string, c: JobCard, job: ProductJob) {
   let body = "";
   if (failed) body = `<div class="pjob-err">${escapeHtml(job.error ?? "Bu ürün okunamadı.")}</div>`;
   else if (!p) body = `<div class="pbar"><i style="width:${fastIdx >= 0 ? 14 + fastIdx * 22 : 6}%"></i></div><div class="pjob-stage">${escapeHtml(job.stage || "Sırada")}</div>`;
-  else if (ms === "running" || ms === "queued") body = `<div class="pbar indet"><i></i></div><div class="pjob-stage">Odaya eklendi · gerçek 3D model hazırlanıyor, hazır olunca kendiliğinden yerine geçecek</div>`;
-  else if (ms === "done") body = `<div class="pjob-ok">${icon("check")} 3D model hazır</div>`;
-  else if (ms === "quota" || ms === "failed") body = `<div class="pjob-stage">Önizleme kullanılıyor. ${escapeHtml(p.model_note ?? "")}</div>`;
+  else if (modelReady(p)) body = `<div class="pjob-ok">${icon("check")} 3D model hazır · gerçek ölçüsünde odada</div>`;
+  else if (ms === "running" || ms === "queued" || !ms) body = `<div class="pbar indet"><i></i></div><div class="pjob-stage">Gerçek ölçülerde 3D model hazırlanıyor (birkaç dakika sürebilir). Hazır olunca odaya kendiliğinden gelecek.</div>`;
+  else if (ms === "quota" || ms === "failed") body = `<div class="pjob-err">3D model şu an oluşturulamadı. ${escapeHtml(p.model_note ?? "")}</div>`;
   c.el.className = "pjob" + (failed ? " err" : "");
   c.el.innerHTML = `
     <div class="pjob-top">
@@ -596,12 +607,24 @@ function renderJob(jid: string, c: JobCard, job: ProductJob) {
       <button class="icon-btn sm x" aria-label="Kapat">${icon("x")}</button>
     </div>
     ${body}
-    ${p ? `<div class="pjob-actions"><button class="btn outline detail">Ölçüler ve bilgi</button>${failed ? "" : '<button class="btn ghost-btn add">Tekrar ekle</button>'}</div>` : ""}`;
+    ${p ? `<div class="pjob-actions"><button class="btn outline detail">Ölçüler ve bilgi</button>${
+      failed ? "" : modelReady(p) ? '<button class="btn ghost-btn add">Tekrar ekle</button>'
+      : ms === "quota" || ms === "failed" ? '<button class="btn ghost-btn retry">Tekrar dene</button><button class="btn ghost-btn proxy">Basit modelle ekle</button>' : ""}</div>` : ""}`;
   c.el.querySelector<HTMLButtonElement>(".x")!.onclick = () => closeJob(jid);
   if (p) {
     c.el.querySelector<HTMLButtonElement>(".detail")!.onclick = () => openProduct(p.id);
+    const cur = () => catalog.find((x) => x.id === p.id) ?? p;
     const add = c.el.querySelector<HTMLButtonElement>(".add");
-    if (add) add.onclick = () => addProduct(catalog.find((x) => x.id === p.id) ?? p);
+    if (add) add.onclick = () => addProduct(cur());
+    const proxy = c.el.querySelector<HTMLButtonElement>(".proxy");
+    if (proxy) proxy.onclick = () => addProduct(cur(), { allowProxy: true });
+    const retry = c.el.querySelector<HTMLButtonElement>(".retry");
+    if (retry) retry.onclick = async () => {
+      try {
+        closeJob(jid);
+        trackProductJob((await regenerateProduct(p.id)).job);
+      } catch (e) { toast((e as Error).message); }
+    };
   }
 }
 
@@ -632,24 +655,26 @@ function trackProductJob(jid: string, autoAdd = true) {
       const known = catalog.find((x) => x.id === p.id);
       const modelChanged = !known || known.model !== p.model;
       upsertCatalog(p);
-      if (!card.added) {
-        card.added = true;
-        card.model = p.model;
-        const placed = stage.placed.filter((x) => x.product.id === p.id);
+      const placed = stage.placed.filter((x) => x.product.id === p.id);
+      if (modelReady(p)) {
         if (placed.length) {
-          if (placed.some((x) => x.product.model !== p.model)) await swapPlaced(p);
-        } else if (card.autoAdd && stage.room) {
-          await addProduct(p);
-          toast(`${p.name.slice(0, 48)} gerçek ölçüsünde eklendi. Yerleştirmek istediğin yere tıkla.`, 6000);
-        } else if (card.autoAdd) {
-          toast(`${p.name.slice(0, 48)} ürünlerine eklendi. Bir oda açınca yerleştirebilirsin.`, 6000);
+          // already in the room (e.g. a regenerated model): swap in place
+          if (modelChanged || placed.some((x) => x.product.model !== p.model)) {
+            await swapPlaced(p);
+            if (card.added) toast(`${p.name.slice(0, 48)}: yeni 3D model odada yerine geçti.`, 5000);
+          }
+          card.added = true;
+        } else if (!card.added) {
+          card.added = true;
+          if (card.autoAdd && stage.room) {
+            await addProduct(p);
+            toast(`${p.name.slice(0, 48)} gerçek ölçüsünde hazır. ${canHover ? "Yerleştirmek istediğin yere tıkla." : "Sürükleyerek yerleştir."}`, 6000);
+          } else if (card.autoAdd) {
+            toast(`${p.name.slice(0, 48)} ürünlerine eklendi. Bir oda açınca yerleştirebilirsin.`, 6000);
+          }
         }
-      } else if (modelChanged && card.model !== p.model) {
-        card.model = p.model;
-        await swapPlaced(p);
-        if (p.model_status === "done") toast(`${p.name.slice(0, 48)}: gerçek 3D model hazır ve odadaki önizlemenin yerine geçti.`, 5000);
+        if (!card.done) card.done = window.setTimeout(() => closeJob(jid), 9000);
       }
-      if (p.model_status === "done" && !card.done) card.done = window.setTimeout(() => closeJob(jid), 9000);
     }
     const active = st.status === "queued" || st.status === "running" || st.status === "ready" || st.model_status === "queued" || st.model_status === "running";
     if (active && st.status !== "error") card.timer = window.setTimeout(tick, st.status === "ready" ? 1500 : 700);
@@ -709,7 +734,7 @@ function renderProduct(p: Product) {
   let status = "";
   if (linked) {
     if (ms === "done") status = `<span class="ok">${p.stage === "retailer" ? "Satıcının kendi 3D modeli" : "Gerçek 3D model"}</span>`;
-    else if (ms === "running" || ms === "queued") status = "<span>Gerçek 3D model hazırlanıyor. Hazır olunca odadaki önizlemenin yerine kendiliğinden geçer.</span>";
+    else if (ms === "running" || ms === "queued") status = "<span>Gerçek ölçülerde 3D model hazırlanıyor. Hazır olunca odaya ekleyebilirsin.</span>";
     else if (ms === "quota" || ms === "failed") status = `<span class="warn">${escapeHtml(p.model_note || "3D model üretilemedi.")}</span>`;
   }
   const inRoom = stage.placed.some((x) => x.product.id === p.id);
@@ -734,7 +759,9 @@ function renderProduct(p: Product) {
         </div>`}
         ${status ? `<div class="pd-status">${status}${ms === "quota" || ms === "failed" ? '<button class="link-btn retry">Yeniden dene</button>' : ""}</div>` : ""}
         <div class="pd-actions">
-          <button class="btn primary add">${icon("plus")}${inRoom ? "Bir tane daha ekle" : "Odaya ekle"}</button>
+          ${modelReady(p) ? `<button class="btn primary add">${icon("plus")}${inRoom ? "Bir tane daha ekle" : "Odaya ekle"}</button>`
+            : modelPending(p) ? `<button class="btn primary add" disabled>3D model hazırlanıyor…</button>`
+            : `<button class="btn primary add proxy">${icon("plus")}Basit modelle ekle</button>`}
           ${linked && p.source_url ? `<a class="btn outline" href="${escapeHtml(p.source_url)}" target="_blank" rel="noopener">${icon("ext")}Mağazada gör</a>` : ""}
           ${p.custom ? "" : `<a class="btn outline" href="/ar.html?p=${encodeURIComponent(p.id)}" target="_blank" title="Telefonda canlı AR">${icon("phone")}AR</a>`}
         </div>
@@ -744,7 +771,10 @@ function renderProduct(p: Product) {
   const body = $("product-body");
   fillImg(body.querySelector("img")!, p);
   body.querySelector<HTMLButtonElement>(".close")!.onclick = () => productDlg.close();
-  body.querySelector<HTMLButtonElement>(".add")!.onclick = () => { productDlg.close(); void addProduct(catalog.find((x) => x.id === p.id) ?? p); };
+  body.querySelector<HTMLButtonElement>(".add")!.onclick = (e) => {
+    productDlg.close();
+    void addProduct(catalog.find((x) => x.id === p.id) ?? p, { allowProxy: (e.currentTarget as HTMLElement).classList.contains("proxy") });
+  };
   body.querySelector<HTMLButtonElement>(".del")?.addEventListener("click", async () => {
     if (!confirm(`"${p.name}" silinsin mi?`)) return;
     for (const q of stage.placed.filter((q) => q.product.id === p.id)) stage.remove(q);
@@ -956,6 +986,7 @@ window.addEventListener("keydown", (e) => {
 
 function syncModeUI() {
   const d3 = stage.mode === "3d" && stage.has3d;
+  if (d3 && erase.on) setErase(false);
   document.body.classList.toggle("mode-3d", d3);
   document.querySelectorAll<HTMLButtonElement>("#mode-seg button").forEach((b) => {
     b.classList.toggle("on", b.dataset.mode === (d3 ? "3d" : "photo"));
@@ -1192,6 +1223,201 @@ document.addEventListener("pointerdown", (e) => {  // tap outside the sheet clos
     document.body.classList.remove("shop-open");
   }
 });
+
+// ------------------------------------------------------------------ removing a real object from the room
+
+const erase = {
+  on: false, view: 0, points: [] as number[][], labels: [] as number[], options: [] as SegOption[], idx: -1,
+  label: 1, busy: false, req: 0,
+};
+const slugOf = () => (stage.room?.id.startsWith("srv:") ? stage.room.id.slice(4) : null);
+
+function placeEraseOverlay() {
+  const b = stage.photoBox();
+  for (const id of ["erase-ov", "erase-pts"]) {
+    Object.assign($(id).style, { left: `${b.left}px`, top: `${b.top}px`, width: `${b.width}px`, height: `${b.height}px` });
+  }
+}
+
+function renderErase() {
+  const o = erase.idx >= 0 ? erase.options[erase.idx] ?? null : null;
+  $("erase-ov").hidden = !o;
+  if (o) $<HTMLImageElement>("erase-ov").src = o.overlay;
+  const p = stage.room?.meta.photos[erase.view];
+  $("erase-pts").hidden = !erase.points.length;
+  $("erase-pts").innerHTML = p ? erase.points.map(([x, y], k) =>
+    `<i class="${erase.labels[k] ? "pos" : "neg"}" style="left:${(x / p.width) * 100}%;top:${(y / p.height) * 100}%"></i>`).join("") : "";
+  placeEraseOverlay();
+  const edits = stage.room?.meta.edits?.length ?? 0;
+  $("eb-undo").hidden = erase.busy || !!o || !edits;
+  $("eb-title").textContent = erase.busy ? "Eşya kaldırılıyor…"
+    : o ? (o.size_cm ? `Seçilen eşya · yaklaşık ${o.size_cm[0]} × ${o.size_cm[2]} × ${o.size_cm[1]} cm` : "Seçilen alan")
+    : "Kaldırmak istediğin eşyaya tıkla";
+  if (!erase.busy) {
+    $("eb-sub").textContent = o
+      ? (o.floor > 0.25 ? "Bu seçim zemine benziyor: eşyanın üstüne tıkla."
+        : o.wall > 0.35 ? "Bu seçim duvara benziyor: eşyanın üstüne tıkla."
+        : "Eksik kalan yere tıkla, fazla seçilen yeri “Çıkar” ile düzelt. Hazırsa Kaldır.")
+      : "Eşya bütün fotoğraflardan silinir, yeri boşalır ve oraya yeni ürün koyabilirsin.";
+  }
+  $<HTMLButtonElement>("eb-go").disabled = erase.busy || !o;
+  $<HTMLButtonElement>("eb-clear").disabled = erase.busy || !erase.points.length;
+  $<HTMLButtonElement>("eb-smaller").disabled = erase.busy || !o || erase.idx <= 0;
+  $<HTMLButtonElement>("eb-bigger").disabled = erase.busy || !o || erase.idx >= erase.options.length - 1;
+  $("eb-progress").hidden = !erase.busy;
+  $("eb-actions").classList.toggle("busy", erase.busy);
+  document.querySelectorAll<HTMLButtonElement>("#eb-mode button").forEach((b) => b.classList.toggle("on", Number(b.dataset.l) === erase.label));
+}
+
+function resetSelection() {
+  erase.points = [];
+  erase.labels = [];
+  erase.options = [];
+  erase.idx = -1;
+}
+
+function setErase(on: boolean) {
+  if (on && (!slugOf() || stage.mode !== "photo")) {
+    toast("Eşya kaldırma fotoğraf modunda ve sunucudaki odalarda çalışır.");
+    return;
+  }
+  if (!on && erase.busy) return;
+  erase.on = on;
+  resetSelection();
+  erase.label = 1;
+  erase.view = stage.photoIndex;
+  stage.inputLocked = on;
+  if (on) {
+    stage.cancelCarry();
+    stage.select(null);
+    closePopovers();
+  }
+  document.body.classList.toggle("erase-mode", on);
+  $("erase-bar").hidden = !on;
+  $("erase-btn").classList.toggle("on", on);
+  renderErase();
+}
+
+async function runSegment() {
+  const slug = slugOf();
+  if (!slug || !erase.points.length) return;
+  const req = ++erase.req;
+  $("eb-title").textContent = "Seçiliyor…";
+  try {
+    const r = await segmentObject(slug, { view: erase.view, points: erase.points, labels: erase.labels });
+    if (req !== erase.req || !erase.on) return;
+    // a refining click keeps the granularity the user chose; the first click takes the "whole object"
+    const keep = erase.idx >= 0 && erase.points.length > 1 && r.options.length === erase.options.length;
+    erase.options = r.options;
+    erase.idx = keep ? Math.min(erase.idx, r.options.length - 1) : r.best;
+  } catch (e) {
+    toast((e as Error).message);
+  }
+  renderErase();
+}
+
+$("erase-btn").onclick = () => setErase(!erase.on);
+$("eb-cancel").onclick = () => setErase(false);
+$("eb-clear").onclick = () => { resetSelection(); renderErase(); };
+$("eb-smaller").onclick = () => { erase.idx = Math.max(0, erase.idx - 1); renderErase(); };
+$("eb-bigger").onclick = () => { erase.idx = Math.min(erase.options.length - 1, erase.idx + 1); renderErase(); };
+document.querySelectorAll<HTMLButtonElement>("#eb-mode button").forEach((b) => (b.onclick = () => { erase.label = Number(b.dataset.l); renderErase(); }));
+$("stage").addEventListener("pointerdown", (e) => {
+  if (!erase.on || erase.busy || e.button !== 0) return;
+  if (stage.photoIndex !== erase.view) {  // another photo: start over there
+    erase.view = stage.photoIndex;
+    resetSelection();
+  }
+  const px = stage.photoPixel(e);
+  if (!px) return;
+  e.preventDefault();
+  erase.points.push([Math.round(px.x), Math.round(px.y)]);
+  erase.labels.push(e.altKey ? 0 : erase.label);
+  renderErase();
+  void runSegment();
+});
+new ResizeObserver(() => { if (erase.on) placeEraseOverlay(); }).observe($("stage"));
+
+/** Friendly progress text from the server's log lines. */
+function eraseStage(log: string[], secs: number): string {
+  const last = log[log.length - 1] ?? "";
+  const t = secs > 5 ? ` (${secs} sn)` : "";
+  if (/object seen|candidate volume|no clean mask/.test(last)) return `Eşya diğer fotoğraflarda bulunuyor…${t}`;
+  if (/object volume|seen in/.test(last)) return `Eşyanın 3B hacmi çıkarılıyor…${t}`;
+  if (/cells under|real pixels/.test(last)) return `Zemin ve duvarlar diğer açılardan tamamlanıyor…${t}`;
+  if (/removed in/.test(last)) return "Oda güncelleniyor…";
+  return `Eşya kaldırılıyor, bu 1-3 dakika sürebilir…${t}`;
+}
+
+$("eb-go").onclick = async () => {
+  const slug = slugOf();
+  if (!slug || erase.idx < 0) return;
+  erase.busy = true;
+  renderErase();
+  $("eb-sub").textContent = "Eşya bütün fotoğraflarda bulunuyor…";
+  const view = erase.view;
+  try {
+    const jid = (await removeObject(slug, { view, points: erase.points, labels: erase.labels, option: erase.idx })).job;
+    const t0 = Date.now();
+    let st = await editJob(jid);
+    while (st.status === "queued" || st.status === "running") {
+      await new Promise((r) => setTimeout(r, 1500));
+      st = await editJob(jid);
+      $("eb-sub").textContent = eraseStage(st.log, Math.round((Date.now() - t0) / 1000));
+    }
+    if (st.status === "error") throw new Error(st.error ?? "Kaldırılamadı");
+    erase.busy = false;
+    setErase(false);
+    await reopenRoom(slug, view);
+    toast("Eşya kaldırıldı. Yeri artık boş: oraya yeni ürün koyabilirsin.", 6000);
+  } catch (e) {
+    erase.busy = false;
+    renderErase();
+    toast((e as Error).message, 6000);
+  }
+};
+
+async function reopenRoom(slug: string, view: number) {
+  await openRoom(await loadRoomFromServer(slug));
+  if (stage.room && view < stage.room.meta.photos.length) await stage.showPhoto(view);
+  markThumb();
+  syncUndoErase();
+}
+
+function syncUndoErase() {
+  const n = stage.room?.meta.edits?.length ?? 0;
+  $("undo-erase").hidden = !n || !slugOf();
+  $("undo-erase").querySelector("span")!.textContent = n > 1 ? `Kaldırılan son eşyayı geri getir (${n} kaldırıldı)` : "Kaldırılan eşyayı geri getir";
+}
+
+async function undoLastErase() {
+  const slug = slugOf();
+  if (!slug) return;
+  busy(true);
+  try {
+    await undoEdit(slug);
+    const view = stage.photoIndex;
+    if (erase.on) setErase(false);
+    await reopenRoom(slug, view);
+    toast("Eşya geri getirildi.");
+  } catch (e) {
+    toast((e as Error).message);
+  } finally {
+    busy(false);
+  }
+}
+$("eb-undo").onclick = () => void undoLastErase();
+$("undo-erase").onclick = () => void undoLastErase();
+document.addEventListener("keydown", (e) => {
+  if (!erase.on || (e.target as HTMLElement).closest("input, textarea")) return;
+  if (e.key === "Escape") {
+    e.stopPropagation();
+    setErase(false);
+  } else if (e.key === "Enter" && erase.idx >= 0 && !erase.busy) {
+    e.stopPropagation();
+    $<HTMLButtonElement>("eb-go").click();
+  }
+}, true);
 
 // ------------------------------------------------------------------ start
 

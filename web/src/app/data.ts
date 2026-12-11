@@ -34,6 +34,7 @@ export interface RoomMeta {
   build_3d?: boolean;
   surface?: { file: string; triangles?: number };
   occupancy?: { file: string; voxel: number; origin: number[]; dims: number[]; order: "xyz"; floor_seen?: string };
+  edits?: { id: string; view: number; size_cm: number[] | null; created: number }[];
   texture?: { file: string; pages: number; page_size: number; texels_per_m: number; seen_fraction: number; photo_gains?: number[][]; version?: number };
   splat?: { file: string; count: number; model: string };
   completion?: {
@@ -287,3 +288,14 @@ export async function loadFloorSeen(room: Room): Promise<Uint8Array | null> {
   const a = new Uint8Array(await r.arrayBuffer());
   return a.length === o.dims[0] * o.dims[2] ? a : null;
 }
+
+// ------------------------------------------------------------------ removing real objects
+
+export interface SegOption { overlay: string; score: number; size_cm: number[] | null; floor: number; wall: number }
+export const segmentObject = (slug: string, body: { view: number; points: number[][]; labels: number[] }) =>
+  postJSON<{ best: number; options: SegOption[] }>(`/api/rooms/${encodeURIComponent(slug)}/segment`, body);
+export const removeObject = (slug: string, body: { view: number; points: number[][]; labels: number[]; option: number }) =>
+  postJSON<{ job: string }>(`/api/rooms/${encodeURIComponent(slug)}/remove`, body);
+export interface EditJob { id: string; status: "queued" | "running" | "done" | "error"; error: string | null; log: string[]; result: { size_cm: number[] | null } | null }
+export const editJob = (id: string) => fetchJSON<EditJob>(`/api/edits/${encodeURIComponent(id)}`);
+export const undoEdit = (slug: string) => postJSON<{ undone: string[]; remaining: number }>(`/api/rooms/${encodeURIComponent(slug)}/edits/undo`, {});

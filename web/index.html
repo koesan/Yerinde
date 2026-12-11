@@ -76,6 +76,7 @@
 
           <!-- photo-view options (top left, photo only) -->
           <div id="photo-tools" class="float-tools needs-room">
+            <button id="erase-btn" class="chip-btn erase-btn needs-server" title="Odadaki gerçek bir eşyayı fotoğraflardan kaldır"><i data-icon="eraser"></i> Eşyayı kaldır</button>
             <div class="seg small" id="view-seg">
               <button data-view="photo" class="on">Fotoğraf</button>
               <button data-view="depth" title="Derinlik haritası (D)">Derinlik</button>
@@ -174,6 +175,31 @@
             </div>
           </section>
 
+          <!-- removing a real object: selection preview + bar -->
+          <img id="erase-ov" class="erase-ov" alt="" hidden />
+          <div id="erase-pts" class="erase-pts" hidden></div>
+          <div id="erase-bar" class="erase-bar" hidden>
+            <div class="eb-main">
+              <div class="eb-text">
+                <b id="eb-title">Kaldırmak istediğin eşyaya tıkla</b>
+                <small id="eb-sub">Eşya bütün fotoğraflardan silinir, yeri boşalır ve oraya yeni ürün koyabilirsin.</small>
+              </div>
+              <div class="eb-progress" id="eb-progress" hidden><div class="pbar indet"><i></i></div></div>
+            </div>
+            <div class="eb-actions" id="eb-actions">
+              <div class="seg small" id="eb-mode" title="Seçime ekle / seçimden çıkar (Alt + tık da çıkarır)">
+                <button data-l="1" class="on"><i data-icon="plus"></i>Ekle</button>
+                <button data-l="0"><i data-icon="minus"></i>Çıkar</button>
+              </div>
+              <button id="eb-smaller" class="btn ghost-btn" disabled>Daha küçük</button>
+              <button id="eb-bigger" class="btn ghost-btn" disabled>Daha büyük</button>
+              <button id="eb-clear" class="btn ghost-btn" disabled>Temizle</button>
+              <button id="eb-undo" class="btn ghost-btn" hidden>Son kaldırılanı geri getir</button>
+              <button id="eb-cancel" class="btn outline">Vazgeç</button>
+              <button id="eb-go" class="btn primary" disabled><i data-icon="eraser"></i>Kaldır</button>
+            </div>
+          </div>
+
           <button id="fab-shop" class="fab mobile-only needs-room"><i data-icon="plus"></i> Ürün ekle</button>
 
           <!-- photo strip -->
@@ -248,6 +274,7 @@
           <ul id="warnings" class="warnings"></ul>
           <div class="btn-col">
             <button id="add-photos" class="btn outline"><i data-icon="camera"></i> Odaya fotoğraf ekle</button>
+            <button id="undo-erase" class="btn outline" hidden><i data-icon="undo"></i> <span>Kaldırılan eşyayı geri getir</span></button>
             <button id="delete-room" class="btn outline danger-text"><i data-icon="trash"></i> Odayı sil</button>
           </div>
         </section>

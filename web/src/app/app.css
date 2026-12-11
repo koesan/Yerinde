@@ -568,3 +568,47 @@ kbd { display: inline-block; min-width: 22px; padding: 1px 6px; border: 1px soli
   #stage { bottom: 78px; }
   .fab { bottom: 92px; }
 }
+
+/* link products whose 3D model is still being made: visible, not addable yet */
+.pcard.pending .pcard-img img { filter: saturate(.6) brightness(1.03); }
+.pcard.pending .pcard-add { background: rgba(22, 22, 22, .72); }
+
+/* ---------------------------------------------------------------- removing a real object */
+.erase-btn { background: #fff; }
+.erase-btn.on { background: var(--text); color: #fff; border-color: var(--text); }
+#photo-tools { display: flex; gap: 8px; align-items: center; }
+body.erase-mode #stage canvas { cursor: crosshair; }
+body.erase-mode #view-seg, body.erase-mode .fab, body.erase-mode #coach, body.erase-mode #fit-badge, body.erase-mode #legend { display: none !important; }
+.erase-ov, .erase-pts { position: absolute; pointer-events: none; z-index: 4; }
+.erase-ov { object-fit: fill; animation: eo-in .18s ease-out; }
+@keyframes eo-in { from { opacity: 0; } to { opacity: 1; } }
+.erase-pts i {
+  position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%;
+  border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .45);
+}
+.erase-pts i.pos { background: var(--accent); }
+.erase-pts i.neg { background: #e5484d; }
+.erase-bar {
+  position: absolute; left: 50%; bottom: 104px; transform: translateX(-50%); z-index: 8;
+  width: min(860px, calc(100% - 28px)); background: #fff; border: 1px solid var(--line); border-radius: 16px;
+  box-shadow: var(--shadow-lg); padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;
+}
+body.mode-3d .erase-bar { display: none; }
+.eb-main { display: flex; align-items: center; gap: 14px; }
+.eb-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.eb-text b { font-size: 15px; }
+.eb-text small { color: var(--muted); font-size: 13px; line-height: 1.35; }
+.eb-progress { width: 180px; flex: none; }
+.eb-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.eb-actions #eb-go { margin-left: auto; }
+.eb-actions.busy > :not(#eb-go) { display: none; }
+.eb-actions.busy #eb-go { display: none; }
+.eb-actions .seg button { display: inline-flex; align-items: center; gap: 4px; }
+.eb-actions .seg svg { width: 14px; height: 14px; }
+@media (max-width: 600px) {
+  .erase-bar { bottom: 88px; padding: 12px; }
+  .eb-actions .btn { padding: 0 10px; }
+  .eb-progress { width: 90px; }
+  .erase-btn { font-size: 0; padding: 0 10px; }
+  .erase-btn svg { margin: 0; }
+}

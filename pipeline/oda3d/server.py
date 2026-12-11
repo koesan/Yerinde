@@ -192,7 +192,8 @@ def list_rooms() -> list[dict]:
         out.append({"slug": p.parent.name, "name": m.get("name"), "created": m.get("created"),
                     "photos": len(m.get("photos", [])), "size_m": m.get("room", {}).get("size_m"),
                     "build_3d": m.get("build_3d", True),
-                    "thumb": f"/photorooms/{p.parent.name}/photos/00.jpg"})
+                    "thumb": f"/photorooms/{p.parent.name}/{(m.get('photos') or [{}])[0].get('file', 'photos/00.jpg')}",
+                    "edits": len(m.get("edits") or [])})
     return out
 
 
@@ -404,6 +405,134 @@ def create_app():
             raise HTTPException(404, "Unknown room")
         shutil.move(str(src), str(TRASH / f"{src.name}-{int(time.time())}"))  # recoverable
         return {"ok": True}
+
+    # ---------------------------------------------------------------- removing real objects from a room
+
+    edit_jobs: dict[str, dict] = {}
+    edit_lock = threading.Lock()  # one removal at a time (GPU, room files)
+
+    def _room_dir(slug: str) -> Path:
+        room = ROOMS / slugify(slug)
+        if not (room / "room.json").exists() or room.parent != ROOMS:
+            raise HTTPException(404, "Unknown room")
+        return room
+
+    def _points(payload: dict) -> tuple[int, list, list]:
+        try:
+            view = int(payload.get("view", 0))
+            pts = [[float(x), float(y)] for x, y in payload.get("points", [])][:12]
+            labels = [int(bool(v)) for v in payload.get("labels", [1] * len(pts))][:len(pts)]
+        except (TypeError, ValueError):
+            raise HTTPException(400, "points must be [[x, y], ...]")
+        if not pts or not any(labels):
+            raise HTTPException(400, "Kaldırılacak eşyaya en az bir kez tıkla")
+        return view, pts, labels
+
+    def _overlay_png(mask, max_side: int = 900) -> str:
+        """Selection preview: tinted fill + white outline, transparent elsewhere (data URL)."""
+        import base64
+
+        import cv2
+        import numpy as np
+
+        h, w = mask.shape
+        s = min(1.0, max_side / max(h, w))
+        m = cv2.resize(mask.astype(np.uint8), (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_NEAREST)
+        rgba = np.zeros(m.shape + (4,), np.uint8)
+        rgba[m > 0] = (255, 107, 47, 110)  # BGRA: accent blue, see-through
+        cnt, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(rgba, cnt, -1, (255, 255, 255, 255), 2)
+        ok, buf = cv2.imencode(".png", rgba)
+        return "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode()
+
+    @app.post("/api/rooms/{slug}/segment")
+    def segment_object(slug: str, payload: dict = Body(...)):
+        """Click(s) in a photo -> the object it most likely means + finer/coarser alternatives."""
+        from . import edit
+
+        room = _room_dir(slug)
+        view, pts, labels = _points(payload)
+        meta = json.loads((room / "room.json").read_text())
+        if not 0 <= view < len(meta["photos"]):
+            raise HTTPException(400, "Unknown photo")
+        dev = "cpu"
+        got = gpu_lock.acquire(timeout=0.2)  # a room build owns the GPU: SAM runs on the CPU meanwhile
+        try:
+            import torch
+
+            if got and torch.cuda.is_available():
+                dev = "cuda"
+            seg = edit.segment(room, view, pts, labels) if dev == "cuda" else _segment_cpu(edit, room, view, pts, labels)
+        finally:
+            if got:
+                gpu_lock.release()
+        return {"best": seg["best"], "options": [
+            {"overlay": _overlay_png(o["mask"]), "score": round(o["score"], 3), "size_cm": o["size_cm"],
+             "floor": round(o["floor"], 2), "wall": round(o["wall"], 2)} for o in seg["options"]]}
+
+    def _segment_cpu(edit, room, view, pts, labels):
+        orig = edit.sam_masks
+
+        def cpu(*a, **k):
+            k["device"] = "cpu"
+            return orig(*a, **k)
+        edit.sam_masks = cpu
+        try:
+            return edit.segment(room, view, pts, labels)
+        finally:
+            edit.sam_masks = orig
+
+    @app.post("/api/rooms/{slug}/remove")
+    def remove_object(slug: str, payload: dict = Body(...)):
+        """Start removing the selected object from every photo of the room (background job)."""
+        room = _room_dir(slug)
+        view, pts, labels = _points(payload)
+        option = payload.get("option")
+        jid = uuid.uuid4().hex[:12]
+        job = {"id": jid, "room": room.name, "status": "queued", "log": [], "error": None, "result": None,
+               "created": time.time()}
+        edit_jobs[jid] = job
+
+        def run():
+            from . import edit
+
+            with edit_lock:
+                job["status"] = "running"
+                try:
+                    with gpu_lock:
+                        job["result"] = edit.remove_object(room, view, pts, labels,
+                                                           None if option is None else int(option),
+                                                           log=lambda m: job["log"].append(m))
+                    job["status"] = "done"
+                except Exception as exc:
+                    job["status"] = "error"
+                    job["error"] = str(exc) if isinstance(exc, ValueError) else f"Kaldırılamadı: {exc}"
+                    job["log"].append(traceback.format_exc(limit=4))
+                finally:
+                    _free_gpu()
+                    edit.unload()
+
+        threading.Thread(target=run, daemon=True).start()
+        return {"job": jid}
+
+    @app.get("/api/edits/{jid}")
+    def edit_status(jid: str):
+        job = edit_jobs.get(jid)
+        if not job:
+            raise HTTPException(404, "Unknown job")
+        return {k: job[k] for k in ("id", "room", "status", "error", "result")} | {"log": job["log"][-6:]}
+
+    @app.post("/api/rooms/{slug}/edits/undo")
+    def undo_edit(slug: str, payload: dict = Body(default={})):
+        """Bring the last removed object back (or the given one and everything removed after it)."""
+        from . import edit
+
+        room = _room_dir(slug)
+        with edit_lock:
+            try:
+                return edit.undo(room, payload.get("id"))
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
 
     # ---------------------------------------------------------------- products from shop links
 

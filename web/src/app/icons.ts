@@ -15,6 +15,8 @@ const P: Record<string, string> = {
   rotl: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
   rotr: '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>',
   copy: '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
+  eraser: '<path d="m7 21-4-4a2 2 0 0 1 0-2.8L13.2 4a2 2 0 0 1 2.8 0L21 9a2 2 0 0 1 0 2.8L11.8 21Z"/><path d="M7 21h14M9 10l6 6"/>',
+  minus: '<path d="M5 12h14"/>',
   trash: '<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/>',
   wall: '<path d="M20 3v18"/><path d="M4 12h12M12 8l4 4-4 4"/>',
   floor: '<path d="M3 21h18"/><path d="M12 3v12M8 11l4 4 4-4"/>',

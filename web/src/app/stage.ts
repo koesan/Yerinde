@@ -108,6 +108,8 @@ export class Stage extends EventTarget {
   mode: Mode = "photo";
   view: View = "photo";
   photoIndex = 0;
+  /** While another tool owns the photo (removing a real object), clicks do not select/move products. */
+  inputLocked = false;
   scale = 1;                     // calibration factor applied to the room (products keep true size)
   placed: Placed[] = [];
   selected: Placed | null = null;
@@ -1230,6 +1232,22 @@ export class Stage extends EventTarget {
     return { dist, height: pw.y * this.scale, x: e.clientX - r.left + this.renderer.domElement.offsetLeft, y: e.clientY - r.top + this.renderer.domElement.offsetTop };
   }
 
+  /** Photo pixel (full photo resolution) under the pointer in photo mode, or null. */
+  photoPixel(e: MouseEvent): { x: number; y: number } | null {
+    if (this.mode !== "photo" || !this.room) return null;
+    const p = this.room.meta.photos[this.photoIndex];
+    const r = this.renderer.domElement.getBoundingClientRect();
+    const u = (e.clientX - r.left) / r.width, v = (e.clientY - r.top) / r.height;
+    if (u < 0 || v < 0 || u >= 1 || v >= 1) return null;
+    return { x: u * p.width, y: v * p.height };
+  }
+
+  /** Where the photo is drawn, in the host's coordinates (for overlays that must sit on it exactly). */
+  photoBox(): { left: number; top: number; width: number; height: number } {
+    const el = this.renderer.domElement;
+    return { left: el.offsetLeft, top: el.offsetTop, width: el.clientWidth, height: el.clientHeight };
+  }
+
   // ---------------------------------------------------------------- input
 
   private activeCam(): THREE.Camera {
@@ -1382,6 +1400,7 @@ export class Stage extends EventTarget {
     let down: { x: number; y: number } | null = null;
 
     el.addEventListener("pointerdown", (e) => {
+      if (this.inputLocked) return;
       down = { x: e.clientX, y: e.clientY };
       this.clickStart = { x: e.clientX, y: e.clientY, free: !this.carrying && !this.measuring };
       if (this.carrying) {
@@ -1453,6 +1472,7 @@ export class Stage extends EventTarget {
       down = null;
     };
     el.addEventListener("pointermove", (e) => {
+      if (this.inputLocked) return;
       if (this.carrying && !drag) {
         // carried product follows the mouse freely; wall mode is checked when it is put down
         this.raycaster.setFromCamera(this.ndc(e), this.activeCam());
