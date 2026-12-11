@@ -69,6 +69,16 @@ export interface Product {
   source?: string;
   placement?: "floor" | "surface";  // surface = small item for tables/counters
   custom?: boolean;
+  // products made from a shop link (server: data/products/<id>)
+  thumb?: string;
+  stage?: "proxy" | "3d" | "retailer";
+  model_status?: "queued" | "running" | "done" | "quota" | "failed";
+  model_note?: string;
+  source_url?: string;
+  site?: string;
+  subcategory?: string;
+  provider?: string | null;
+  dims?: { known: Record<string, number>; estimated: Record<string, string>; raw: string[]; source?: Record<string, string> };
 }
 
 export async function fetchJSON<T>(url: string): Promise<T> {
@@ -143,6 +153,50 @@ export async function loadCatalog(): Promise<Product[]> {
   const data = await fetchJSON<{ products: Product[] }>("/products/products.json");
   return data.products.map((p) => ({ ...p, model: p.model.includes("/") ? p.model : `/products/${p.model}` }));
 }
+
+// ------------------------------------------------------------------ products from shop links
+
+export async function loadServerProducts(): Promise<Product[]> {
+  try {
+    return (await fetchJSON<{ products: Product[] }>("/api/products")).products;
+  } catch {
+    return [];
+  }
+}
+
+async function postJSON<T>(url: string, body: unknown, method = "POST"): Promise<T> {
+  const r = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const txt = await r.text();
+  if (!r.ok) throw new Error(safeDetail(txt) ?? `HTTP ${r.status}`);
+  return JSON.parse(txt) as T;
+}
+
+/** Starts the job: the product is usable after the fast stage (stand-in model), the 3D model follows. */
+export async function productFromUrl(url: string, sizeCm?: number[], force = false): Promise<string> {
+  return (await postJSON<{ job: string }>("/api/products/from-url", { url, size_cm: sizeCm, force })).job;
+}
+
+export interface ProductJob {
+  id: string; url: string; status: "queued" | "running" | "ready" | "done" | "error"; stage: string;
+  error: string | null; model_status: Product["model_status"] | null; log: string[];
+  steps: { name: string; t: number }[]; product?: Product | null;
+}
+
+export const productJob = (id: string) => fetchJSON<ProductJob>(`/api/products/jobs/${encodeURIComponent(id)}`);
+export const patchProduct = (id: string, body: { size_cm?: number[]; name?: string }) =>
+  postJSON<Product>(`/api/products/${encodeURIComponent(id)}`, body, "PATCH");
+export const regenerateProduct = (id: string) => postJSON<{ job: string }>(`/api/products/${encodeURIComponent(id)}/regenerate`, {});
+export async function deleteProduct(id: string): Promise<void> {
+  const r = await fetch(`/api/products/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+}
+
+export interface Providers {
+  api: string[]; free: string[]; colab: boolean; local: boolean; hf_token: boolean; order: string[];
+  keys: Record<string, boolean>;
+}
+export const getProviders = () => fetchJSON<Providers>("/api/products/providers");
+export const saveProviderKeys = (keys: Record<string, string>) => postJSON<Providers>("/api/products/providers", keys);
 
 // ------------------------------------------------------------------ server API
 

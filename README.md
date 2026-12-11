@@ -31,6 +31,9 @@ python3 -m venv .venv
 # Install PyTorch (CUDA wheel if using an NVIDIA GPU), Depth Anything 3, and pipeline deps:
 .venv/bin/pip install torch torchvision fastapi uvicorn python-multipart opencv-python pillow scipy trimesh open3d xatlas huggingface_hub
 .venv/bin/pip install "git+https://github.com/ByteDance-Seed/Depth-Anything-3.git"
+# Products from shop links (reading pages, cut-outs, free 3D services, shop GLBs):
+.venv/bin/pip install curl_cffi patchright beautifulsoup4 lxml "rembg[cpu]" transformers timm kornia shapely mapbox-earcut gradio_client DracoPy
+.venv/bin/patchright install chromium   # only used when a shop insists on a real browser
 
 # 2. Frontend build (Node.js 18+; once, and after web changes)
 cd ../web && npm install && npm run build
@@ -281,6 +284,38 @@ faces 8–30 cm from real surfaces and texturing them 1 cm inside so real surfac
 brushed-metal diffuse/roughness/normal maps) is generated with
 `cd pipeline && .venv/bin/python tools/make_products.py`. For real products use the retailer's
 GLB/USDZ (most large retailers have them) or a scan/image-to-3D service; keep real dimensions.
+
+### Products from a shop link (`pipeline/oda3d/product/`)
+Paste a product link into **Linkten ürün ekle** (Trendyol, Hepsiburada, Amazon, IKEA tested; other shops through
+schema.org/OpenGraph). Two stages:
+
+1. **Fast (~3–20 s): usable right away.** The page is read like a browser would (`fetch.py`: Chrome TLS fingerprint
+   over HTTP; a real headless Chromium with human pacing only when a site shows a JavaScript check; one page per
+   request, per-site pauses, cache). `extract.py` reads JSON-LD / embedded state / spec tables; `dims.py` finds the
+   **outer** size (TR/EN, mm/cm/m/inch fractions, `55D x 60G x 84Y`, skips seat/package/opened-bed blocks).
+   `images.py` picks the best product shot (plain background, not cropped, no size drawing; pasted-on-white room
+   photos are un-framed first), cuts it out with BiRefNet (GPU ~0.6 s when free, CPU ~12 s) and keeps the main
+   object. `proxy.py` extrudes the silhouette to the real W×H×D: it appears in the room at once, following the
+   pointer until you click.
+2. **3D model (background, one at a time).** `generators.py` tries, in order: the shop's own GLB (IKEA, exact
+   size) → paid APIs if a key is set (Tripo, Meshy, fal.ai) → our Colab worker → free Hugging Face Spaces
+   (Hunyuan3D-2.1, 2mv) → this computer's GPU (Hunyuan3D-2mini turbo, child process under the GPU lock).
+   Free providers return a bare shape: `bake.py` projects the photo onto it (silhouette registration, ray-cast
+   visibility, hidden sides from the product's main color). `normalize.py` turns it upright, faces it +Z (footprint
+   rectangle + the shop's width/depth ratio), stands it on y = 0 and scales it to the exact size. The app swaps the
+   stand-in for the model in place.
+
+Missing sizes are completed from the model's proportions, or typical sizes of the category when that gives
+nonsense (marked in the card, editable: **G / D / Y** → *Uygula* rescales both models in < 1 s).
+Files: `data/products/<id>/` (product.json, proxy.glb, base.glb, model.glb, images/).
+
+**Free 3D, quota:** anonymous Hugging Face ZeroGPU calls are limited to a few per day per IP. Add a free HF token
+(⚙ *3D servisleri* in the app, or `HF_TOKEN`), run `notebooks/oda3d_product_colab.ipynb` on a free T4 and paste its
+`gradio.live` link, or use local generation (`pip install --no-deps git+https://github.com/Tencent/Hunyuan3D-2.git`
++ `diffusers einops omegaconf accelerate pymeshlab`; the 2mini-turbo weights, ~4 GB, download on first use).
+API keys typed in the app are stored in `data/keys.json` (owner-only) and override nothing set in the environment.
+When a shop refuses automated visits, drag the **«Oda3D'ye ekle»** bookmark (same dialog) to the bookmarks bar
+and click it on the product page: the page is sent from your own browser.
 
 ## Tests
 `cd pipeline && .venv/bin/python -m pytest -q tests/`

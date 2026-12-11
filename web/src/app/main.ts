@@ -1,30 +1,54 @@
-// "Try it in your room" app: rooms (photos + depth from the server or a zip) and products.
+// "Try it in your room": rooms (photos + depth from the server or a zip), a product catalog, products from shop links.
 import {
-  MAX_UPLOAD_FILES, type Product, type Room, deleteServerRoom, has3dRoom, jobStatus, listServerRooms, loadCatalog,
-  loadRoomFromServer, loadRoomFromZip, serverAvailable, uploadRoom,
+  MAX_UPLOAD_FILES, type Product, type ProductJob, type Room, type ServerRoom, deleteProduct, deleteServerRoom,
+  getProviders, has3dRoom, jobStatus, listServerRooms, loadCatalog, loadRoomFromServer, loadRoomFromZip,
+  loadServerProducts, patchProduct, productFromUrl, productJob, regenerateProduct, saveProviderKeys, serverAvailable,
+  uploadRoom,
 } from "./data";
+import { hydrateIcons, icon } from "./icons";
 import { type Placed, Stage } from "./stage";
+import { productShot } from "./thumbs";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+hydrateIcons();
 
 const stage = new Stage($("stage"));
 let catalog: Product[] = [];
+let rooms: ServerRoom[] = [];
 let hasServer = false;
 let difixAvail = false;
 (window as unknown as { stage: Stage }).stage = stage;  // handy for debugging in the console
 
 // ------------------------------------------------------------------ helpers
 
-function toast(msg: string, ms = 3500) {
+function toast(msg: string, ms = 3800) {
   const t = $("toast");
   t.textContent = msg;
   t.hidden = false;
   clearTimeout((toast as unknown as { h: number }).h);
   (toast as unknown as { h: number }).h = window.setTimeout(() => (t.hidden = true), ms);
 }
-
-function busy(on: boolean) {
-  $("busy").hidden = !on;
+const busy = (on: boolean) => ($("busy").hidden = !on);
+const cm = (m: number) => Math.round(m * 100);
+const fmt = (m: number) => `${cm(m)} cm`;
+const dimsTxt = (s: { x: number; y: number; z: number } | number[]) =>
+  Array.isArray(s) ? `G ${cm(s[0])} × D ${cm(s[2])} × Y ${cm(s[1])} cm` : `G ${cm(s.x)} × D ${cm(s.z)} × Y ${cm(s.y)} cm`;
+const tl = (n: number) => `${n.toLocaleString("tr-TR")} ₺`;
+const price = (p: Product) => (p.price_try ? tl(p.price_try) : "");
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+function fmtTime(s: number): string {
+  s = Math.max(0, Math.round(s));
+  return s < 60 ? `${s} sn` : `${Math.floor(s / 60)} dk ${String(s % 60).padStart(2, "0")} sn`;
+}
+/** Product picture: the shop photo for link products, a studio render of the 3D model otherwise. */
+function imageOf(p: Product): Promise<string> {
+  return p.thumb ? Promise.resolve(p.thumb) : productShot(p.model);
+}
+function fillImg(img: HTMLImageElement, p: Product) {
+  img.classList.toggle("photo", !!p.thumb);
+  imageOf(p).then((src) => (img.src = src)).catch(() => (img.alt = p.name));
 }
 
 function setRoomUI(on: boolean) {
@@ -32,28 +56,71 @@ function setRoomUI(on: boolean) {
   $("empty").hidden = on;
 }
 
-const fmt = (m: number) => `${(m * 100).toFixed(0)} cm`;
-const price = (p: Product) => (p.price_try ? `${p.price_try.toLocaleString("tr-TR")} ₺` : "");
+// ------------------------------------------------------------------ menus & popovers
+
+function closePopovers(except?: string) {
+  for (const id of ["room-menu", "light-pop", "measure-box"]) if (id !== except) $(id).hidden = true;
+  $("room-btn").setAttribute("aria-expanded", String($("room-menu").hidden !== true));
+  $("light-btn").classList.toggle("on", $("light-pop").hidden !== true);
+  if (except !== "measure-box" && stage.measuring) toggleMeasure(false);
+}
+document.addEventListener("pointerdown", (e) => {
+  const t = e.target as HTMLElement;
+  if (t.closest(".menu, .popover, #room-btn, #light-btn, #measure, #stage")) return;
+  closePopovers();
+});
+$("room-btn").onclick = () => {
+  const open = $("room-menu").hidden === true;
+  closePopovers(open ? "room-menu" : undefined);
+  $("room-menu").hidden = !open;
+  $("room-btn").setAttribute("aria-expanded", String(open));
+};
+$("light-btn").onclick = () => {
+  const open = $("light-pop").hidden === true;
+  closePopovers(open ? "light-pop" : undefined);
+  $("light-pop").hidden = !open;
+  $("light-btn").classList.toggle("on", open);
+};
+$("light-close").onclick = () => closePopovers();
 
 // ------------------------------------------------------------------ rooms
 
-async function refreshRooms(select?: string) {
-  const sel = $<HTMLSelectElement>("room-select");
+const roomLabel = (r: ServerRoom) => `${r.photos} fotoğraf${r.size_m?.[0] ? ` · ${r.size_m[0].toFixed(1)} × ${r.size_m[2].toFixed(1)} m` : ""}`;
+const currentSlug = () => (stage.room?.id.startsWith("srv:") ? stage.room.id.slice(4) : "");
+
+async function refreshRooms() {
   hasServer = await serverAvailable();
-  if (hasServer) {  // Difix3D+ is offered only where the server has it installed
-    fetch("/api/health").then((r) => r.json()).then((h) => (difixAvail = !!h.difix)).catch(() => {});
-  }
+  document.body.classList.toggle("has-server", hasServer);
+  if (hasServer) fetch("/api/health").then((r) => r.json()).then((h) => (difixAvail = !!h.difix)).catch(() => {});
   const note = $("server-note");
+  note.hidden = hasServer;
   if (!hasServer) {
-    note.hidden = false;
-    note.innerHTML = "İşlem sunucusu kapalı. Odayı Colab'da oluşturup <b>zip</b> olarak açabilir ya da <code>python -m oda3d.server</code> çalıştırabilirsin.";
+    note.innerHTML = "İşlem sunucusu kapalı. Odanı Colab'da oluşturup <b>zip</b> olarak açabilir ya da <code>python -m oda3d.server</code> ile sunucuyu başlatabilirsin.";
     return;
   }
-  note.hidden = true;
-  const rooms = await listServerRooms();
-  sel.innerHTML = `<option value="">— oda seç (${rooms.length}) —</option>` +
-    rooms.map((r) => `<option value="${r.slug}">${escapeHtml(r.name)} · ${r.photos} foto · ${r.size_m?.[0]?.toFixed(1)}×${r.size_m?.[2]?.toFixed(1)} m</option>`).join("");
-  if (select) sel.value = select;
+  rooms = await listServerRooms().catch(() => []);
+  renderRoomLists();
+}
+
+function renderRoomLists() {
+  const cur = currentSlug();
+  $("room-list").innerHTML = rooms.length
+    ? rooms.map((r) => `<button class="room-item${r.slug === cur ? " on" : ""}" data-slug="${escapeHtml(r.slug)}">
+        <span class="rthumb" style="background-image:url('${escapeHtml(r.thumb)}')"></span>
+        <span><b>${escapeHtml(r.name)}</b><small>${roomLabel(r)}</small></span></button>`).join("")
+    : '<div class="room-empty">Henüz oda yok. İlk odanı oluştur.</div>';
+  $("room-list").querySelectorAll<HTMLButtonElement>(".room-item").forEach((b) => (b.onclick = () => {
+    closePopovers();
+    void openServerRoom(b.dataset.slug!);
+  }));
+  $("landing-rooms").hidden = !rooms.length;
+  $("landing-room-list").innerHTML = rooms.map((r) => `<button class="room-card" data-slug="${escapeHtml(r.slug)}">
+      <div class="rc-img" style="background-image:url('${escapeHtml(r.thumb)}')"></div>
+      <div class="rc-body"><b>${escapeHtml(r.name)}</b><small>${roomLabel(r)}</small></div></button>`).join("");
+  $("landing-room-list").querySelectorAll<HTMLButtonElement>(".room-card").forEach((b) => (b.onclick = () => void openServerRoom(b.dataset.slug!)));
+  const r = rooms.find((x) => x.slug === cur);
+  $("room-btn-name").textContent = stage.room ? (r?.name ?? stage.room.meta.name ?? "Oda") : "Oda seç";
+  $("room-btn-thumb").style.backgroundImage = r ? `url('${r.thumb}')` : "";
 }
 
 let openToken = 0;
@@ -62,26 +129,37 @@ async function openRoom(room: Room) {
   busy(true);
   try {
     await stage.setRoom(room);
-    if (token !== openToken) return;  // another room was opened meanwhile
+    if (token !== openToken) return;
     setRoomUI(true);
-    syncMode3dButton();
+    syncModeUI();
     renderInfo(room);
     renderThumbs(room);
-    // restore the saved layout (saved once at the end, so an interrupted restore can't truncate it)
-    const items = stage.savedLayout();
-    for (const it of items) {
+    for (const it of stage.savedLayout()) {
       const p = catalog.find((c) => c.id === it.id);
       if (p) await stage.add(p, it, { save: false, select: false });
       if (token !== openToken) return;
     }
     stage.select(null);
     stage.resetHistory();
-    $<HTMLSelectElement>("room-select").value = room.id.startsWith("srv:") ? room.id.slice(4) : "";
+    if (room.id.startsWith("srv:")) localStorage.setItem("oda3d.lastRoom", room.id.slice(4));
     history.replaceState(null, "", room.id.startsWith("srv:") ? `?room=${encodeURIComponent(room.id.slice(4))}` : location.pathname);
+    renderRoomLists();
+    if (!room.id.startsWith("srv:")) $("room-btn-name").textContent = room.meta.name ?? "Oda";
+    renderInRoom();
   } catch (e) {
     toast(`Oda açılamadı: ${(e as Error).message}`, 6000);
     console.error(e);
   } finally {
+    busy(false);
+  }
+}
+
+async function openServerRoom(slug: string) {
+  busy(true);
+  try {
+    await openRoom(await loadRoomFromServer(slug));
+  } catch (e) {
+    toast(`Oda yüklenemedi: ${(e as Error).message}`, 6000);
     busy(false);
   }
 }
@@ -91,27 +169,18 @@ function renderInfo(room: Room) {
   const s = stage.scale;
   const [w, h, d] = m.room.size_m;
   const rows: [string, string][] = [
-    ["Oda (tahmini)", `${(w * s).toFixed(2)} × ${(d * s).toFixed(2)} m`],
-    ["Tavan", m.room.ceiling_height_m ? `${(m.room.ceiling_height_m * s).toFixed(2)} m` : `${(h * s).toFixed(2)} m`],
+    ["Oda ölçüsü", `${(w * s).toFixed(2)} × ${(d * s).toFixed(2)} m`],
+    ["Tavan yüksekliği", `${((m.room.ceiling_height_m ?? h) * s).toFixed(2)} m`],
     ["Fotoğraf", String(m.photos.length)],
-    ["Ölçek", s === 1 ? "otomatik (metrik model)" : `kalibre edildi ×${s.toFixed(3)}`],
-    ["İşlem süresi", `${["load", "da3", "align", "mesh", "texture", "splat"].reduce((t, k) => t + (m.timings_s[k] ?? 0), 0).toFixed(1)} sn`],
+    ["Ölçek", s === 1 ? "Otomatik" : `Düzeltildi (×${s.toFixed(3)})`],
+    ["3D oda", has3dRoom(m) ? "Var" : "Yalnızca fotoğraf modu"],
   ];
-  if (!has3dRoom(m)) rows.push(["Mod", "Yalnızca Fotoğraf Modu (3D kapalı)"]);
-  if (m.texture) rows.push(["3D doku", `${m.texture.pages}×4K · yüzeyin %${Math.round(m.texture.seen_fraction * 100)}'i görülmüş`]);
-  if (m.completion) {
-    const ps = m.completion.planes.filter((p) => !p.skipped);
-    const f = ps.reduce((a, p) => a + p.filled, 0) / Math.max(1, ps.length);
-    rows.push(["AI tamamlama", `${ps.length} yüzey · ortalama %${Math.round(f * 100)} tahmini (LaMa, yerel)`]);
-    const o = m.completion.objects;
-    if (o?.faces) rows.push(["Eşyalar kapatıldı", `${o.area_m2 ?? "?"} m² eksik yüzey · %${Math.round((o.seen_fraction ?? 0) * 100)}'i fotoğraf pikseli, gerisi en yakın görülen renk`]);
-  }
-  if (m.splat) rows.push(["Splat", `${(m.splat.count / 1e6).toFixed(2)} M Gaussian`]);
-    $("add-photos").hidden = !room.id.startsWith("srv:");
-    $("delete-room").hidden = !room.id.startsWith("srv:");
+  if (m.texture) rows.push(["Görülen yüzey", `%${Math.round(m.texture.seen_fraction * 100)}`]);
+  rows.push(["İşlem süresi", `${["load", "da3", "align", "mesh", "texture", "splat"].reduce((t, k) => t + (m.timings_s[k] ?? 0), 0).toFixed(0)} sn`]);
   $("info").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
-  const warn = m.quality.warnings ?? [];
-  $("warnings").innerHTML = warn.map((w) => `<li>⚠️ ${escapeHtml(w)}</li>`).join("");
+  $("warnings").innerHTML = (m.quality.warnings ?? []).map((w) => `<li>${escapeHtml(w)}</li>`).join("");
+  const srv = room.id.startsWith("srv:");
+  $("add-photos").hidden = $("delete-room").hidden = !srv;
 }
 
 function renderThumbs(room: Room) {
@@ -122,51 +191,33 @@ function renderThumbs(room: Room) {
     b.className = "thumb";
     b.style.backgroundImage = `url("${room.url(p.file)}")`;
     b.title = `Fotoğraf ${i + 1}`;
+    b.setAttribute("aria-label", b.title);
     b.onclick = () => stage.showPhoto(i);
     box.appendChild(b);
   });
 }
 
-stage.addEventListener("photo", (e) => {
-  const i = (e as CustomEvent<number>).detail;
-  document.querySelectorAll<HTMLElement>(".thumb").forEach((t, k) => t.classList.toggle("on", k === i && stage.mode === "photo"));
-});
-stage.addEventListener("mode", (e) => {
-  const m = (e as CustomEvent<string>).detail;
-  $("mode3d").classList.toggle("on", m === "3d");
-  document.querySelectorAll<HTMLElement>(".thumb").forEach((t, k) => t.classList.toggle("on", m === "photo" && k === stage.photoIndex));
-});
+function markThumb() {
+  document.querySelectorAll<HTMLElement>(".thumb").forEach((t, k) => {
+    const on = stage.mode === "photo" && k === stage.photoIndex;
+    t.classList.toggle("on", on);
+    if (on) t.scrollIntoView({ block: "nearest", inline: "nearest" });
+  });
+}
+stage.addEventListener("photo", markThumb);
 stage.addEventListener("loading", (e) => busy((e as CustomEvent<boolean>).detail));
 
-async function openServerRoom(slug: string) {
-  busy(true);
-  try {
-    const room = await loadRoomFromServer(slug);
-    await openRoom(room);
-  } catch (e) {
-    toast(`Oda sunucudan yüklenemedi: ${(e as Error).message}`, 6000);
-    console.error(e);
-    busy(false);
-  }
-}
-
-$("room-select").addEventListener("change", (e) => {
-  const slug = (e.target as HTMLSelectElement).value;
-  if (slug) void openServerRoom(slug);
-});
-
 $("delete-room").onclick = async () => {
-  const id = stage.room?.id ?? "";
-  if (!id.startsWith("srv:")) return;
-  const slug = id.slice(4);
+  const slug = currentSlug();
+  if (!slug) return;
   const name = stage.room?.meta.name ?? slug;
-  if (!confirm(`"${name}" odası silinsin mi? (Çöp klasörüne taşınır)`)) return;
+  if (!confirm(`"${name}" odası silinsin mi? (Çöp klasörüne taşınır, geri alınabilir.)`)) return;
   busy(true);
   try {
     await deleteServerRoom(slug);
+    $<HTMLDialogElement>("settings-dlg").close();
     stage.clearRoom();
     setRoomUI(false);
-    $("delete-room").hidden = true;
     history.replaceState(null, "", location.pathname);
     await refreshRooms();
     toast(`"${name}" silindi.`);
@@ -177,21 +228,27 @@ $("delete-room").onclick = async () => {
   }
 };
 
-$("zip-input").addEventListener("change", async (e) => {
-  const f = (e.target as HTMLInputElement).files?.[0];
+async function openZip(f: File | undefined) {
   if (!f) return;
+  closePopovers();
   try {
     await openRoom(await loadRoomFromZip(f, f.name));
   } catch (err) {
     toast((err as Error).message, 6000);
   }
-  (e.target as HTMLInputElement).value = "";
-});
+}
+for (const id of ["zip-input", "zip-input2"]) {
+  $(id).addEventListener("change", async (e) => {
+    const inp = e.target as HTMLInputElement;
+    await openZip(inp.files?.[0]);
+    inp.value = "";
+  });
+}
 
-// ------------------------------------------------------------------ upload
+// ------------------------------------------------------------------ new room / add photos
 
 const dlg = $<HTMLDialogElement>("upload-dlg");
-let addTo: string | null = null;  // server room slug when adding photos to an existing room
+let addTo: string | null = null;
 function syncUploadOptions() {
   const build3d = $<HTMLInputElement>("room-build-3d").checked;
   const difixInput = $<HTMLInputElement>("room-difix");
@@ -201,18 +258,16 @@ function syncUploadOptions() {
   if (!build3d) difixInput.checked = false;
 }
 function openUpload(target: string | null = null) {
-  if (!hasServer) {
-    toast("İşlem sunucusu kapalı: önce `python -m oda3d.server` çalıştır (veya Colab'dan zip aç).", 6000);
-    return;
-  }
-  addTo = typeof target === "string" ? target : null;
-  $("upload-title").textContent = addTo ? `Odaya fotoğraf ekle: ${stage.room?.meta.name ?? ""}` : "Yeni oda";
+  closePopovers();
+  if (!hasServer) return toast("Oda oluşturmak için işlem sunucusu çalışmalı (python -m oda3d.server) ya da Colab'dan zip aç.", 6000);
+  addTo = target;
+  $("upload-title").textContent = addTo ? "Odaya fotoğraf ekle" : "Yeni oda";
   $("upload-add-note").hidden = !addTo;
   $("room-name-row").hidden = $("room-quality-row").hidden = !!addTo;
   if (!addTo) $<HTMLInputElement>("room-build-3d").checked = true;
   syncUploadOptions();
   $<HTMLInputElement>("room-name").required = !addTo;
-  $<HTMLButtonElement>("upload-go").textContent = addTo ? "Ekle ve yeniden işle" : "Odayı oluştur";
+  $("upload-go").textContent = addTo ? "Ekle ve yeniden işle" : "Odayı oluştur";
   $("upload-progress").hidden = true;
   $<HTMLButtonElement>("upload-go").disabled = false;
   dlg.showModal();
@@ -220,22 +275,22 @@ function openUpload(target: string | null = null) {
 $("new-room").onclick = () => openUpload();
 $("empty-new").onclick = () => openUpload();
 $("add-photos").onclick = () => {
-  const id = stage.room?.id ?? "";
-  if (!id.startsWith("srv:")) return toast("Fotoğraf eklemek için oda sunucuda olmalı (zip'ten açılan odalara eklenemez).");
-  openUpload(id.slice(4));
+  const slug = currentSlug();
+  if (!slug) return toast("Zip'ten açılan odalara fotoğraf eklenemez.");
+  $<HTMLDialogElement>("settings-dlg").close();
+  openUpload(slug);
 };
-$("upload-cancel").onclick = () => dlg.close();
+$("upload-cancel").onclick = $("upload-x").onclick = () => dlg.close();
 
 const filesInput = $<HTMLInputElement>("room-files");
 async function showEstimate() {
   const fs = [...(filesInput.files ?? [])];
   if (!fs.length) {
-    $("drop-text").textContent = "Fotoğrafları / videoyu seç veya buraya sürükle";
+    $("drop-text").textContent = "Fotoğrafları veya videoyu seç";
     return;
   }
-  const info = `${fs.length} dosya seçildi (${(fs.reduce((a, f) => a + f.size, 0) / 1e6).toFixed(1)} MB)`;
+  const info = `${fs.length} dosya seçildi · ${(fs.reduce((a, f) => a + f.size, 0) / 1e6).toFixed(1)} MB`;
   $("drop-text").textContent = info;
-  // estimated build time for this many photos (a video ~24 frames) at the chosen quality on this server
   const n = fs.filter((f) => !f.type.startsWith("video/")).length + 24 * fs.filter((f) => f.type.startsWith("video/")).length
     + (addTo ? (stage.room?.meta.photos.length ?? 0) : 0);
   const q = addTo ? "auto" : $<HTMLSelectElement>("room-quality").value;
@@ -245,90 +300,89 @@ async function showEstimate() {
     const r = await fetch(`/api/estimate?photos=${n}&quality=${encodeURIComponent(q)}&difix=${dfx}&build_3d=${build3d}`);
     if (r.ok) {
       const e = await r.json();
-      $("drop-text").textContent = `${info} · tahmini süre ≈ ${fmtTime(e.total_s)}${e.gpu ? "" : " (ekran kartı yok)"}`;
+      $("drop-text").textContent = `${info} · yaklaşık ${fmtTime(e.total_s)}`;
     }
   } catch { /* estimate is optional */ }
 }
 filesInput.addEventListener("change", showEstimate);
 $("room-quality").addEventListener("change", showEstimate);
-$("room-build-3d").addEventListener("change", () => {
-  syncUploadOptions();
-  void showEstimate();
-});
+$("room-build-3d").addEventListener("change", () => { syncUploadOptions(); void showEstimate(); });
 $("room-difix").addEventListener("change", showEstimate);
+const dz = $("drop-zone");
+dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("over"); });
+dz.addEventListener("dragleave", () => dz.classList.remove("over"));
+dz.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dz.classList.remove("over");
+  if (e.dataTransfer?.files.length) {
+    filesInput.files = e.dataTransfer.files;
+    filesInput.dispatchEvent(new Event("change"));
+  }
+});
+
+const STAGE_TR: Record<string, string> = {
+  "depth + cameras": "Derinlik ve kameralar", "depth alignment": "Derinlik hizalama", "multi-view check": "Çok görüş kontrolü",
+  "room mesh": "Oda modeli", "gaussian splats": "Gaussian splat", "pose refinement": "Kamera iyileştirme",
+  "solid-space map": "Dolu alan haritası", "view surface": "Yüzeyler", "texture": "Doku ve tamamlama",
+  "AI completion": "Zemin ve duvar tamamlama", "room ≈": "Bitiriliyor",
+};
 
 $("upload-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const files = [...(filesInput.files ?? [])];
   if (!files.length) return toast("Önce fotoğraf veya video seç.");
   const existing = addTo ? (stage.room?.meta.photos.length ?? 0) : 0;
-  if (existing + files.length > MAX_UPLOAD_FILES) {
-    return toast(`En fazla ${MAX_UPLOAD_FILES} dosya yüklenebilir (mevcut: ${existing}, seçili: ${files.length}).`, 6000);
-  }
+  if (existing + files.length > MAX_UPLOAD_FILES) return toast(`En fazla ${MAX_UPLOAD_FILES} dosya yüklenebilir.`, 6000);
   const images = files.filter((f) => f.type.startsWith("image/") || /\.(heic|heif)$/i.test(f.name));
   const videos = files.filter((f) => f.type.startsWith("video/"));
   if (!addTo && !videos.length && images.length < 2) return toast("En az 2 fotoğraf gerekli (15–30 önerilir).");
   const name = $<HTMLInputElement>("room-name").value.trim() || "Oda";
   const bar = $("upload-progress").querySelector("i") as HTMLElement;
+  const head = $("upload-head");
   const log = $("upload-log");
   $("upload-progress").hidden = false;
   $<HTMLButtonElement>("upload-go").disabled = true;
-  log.textContent = "Yükleniyor…";
+  head.textContent = "Fotoğraflar yükleniyor…";
+  log.textContent = "";
   try {
-    const quality = $<HTMLSelectElement>("room-quality").value;
     const build3d = $<HTMLInputElement>("room-build-3d").checked;
-    const job = await uploadRoom(name, files, (f) => (bar.style.width = `${(f * 8).toFixed(0)}%`), quality, addTo,
-      build3d && $<HTMLInputElement>("room-difix").checked, build3d);
+    const job = await uploadRoom(name, files, (f) => (bar.style.width = `${(f * 8).toFixed(0)}%`),
+      $<HTMLSelectElement>("room-quality").value, addTo, build3d && $<HTMLInputElement>("room-difix").checked, build3d);
     bar.style.width = "8%";
     const t0 = performance.now();
     for (;;) {
       await new Promise((r) => setTimeout(r, 1000));
       const st = await jobStatus(job);
       const secs = (performance.now() - t0) / 1000;
-      let head = st.status === "queued" ? `Sırada (${st.queue_position})…` : `İşleniyor… ${fmtTime(secs)}`;
+      head.textContent = st.status === "queued" ? `Sırada (${st.queue_position})…` : `Oda hazırlanıyor · ${fmtTime(secs)}`;
       if (st.status === "running" && st.progress !== undefined) {
-        const pct = Math.round(st.progress * 100);
-        head = `%${pct} · ${STAGE_TR[st.stage ?? ""] ?? "işleniyor"} · geçen ${fmtTime(secs)} · kalan ≈ ${fmtTime(st.eta_s ?? 0)}`
-          + ` (toplam ≈ ${fmtTime(st.total_s ?? 0)})`;
+        head.textContent = `%${Math.round(st.progress * 100)} · ${STAGE_TR[st.stage ?? ""] ?? "İşleniyor"} · kalan yaklaşık ${fmtTime(st.eta_s ?? 0)}`;
         bar.style.width = `${8 + 92 * st.progress}%`;
       }
-      log.textContent = [head, ...st.log].join("\n");
+      log.textContent = st.log.join("\n");
       if (st.status === "done" && st.room) {
         bar.style.width = "100%";
         dlg.close();
-        await refreshRooms(st.room);
+        await refreshRooms();
         await openServerRoom(st.room);
-        toast(addTo ? `Oda yeni fotoğraflarla yeniden oluşturuldu (${st.seconds} sn).` : `Oda hazır (${st.seconds} sn). Ürün ekleyebilirsin.`);
+        toast(addTo ? "Oda yeni fotoğraflarla güncellendi." : "Odan hazır. Sağdan bir ürün seç ya da mağaza linki yapıştır.", 5000);
         break;
       }
       if (st.status === "error") throw new Error(st.error ?? "İşlem başarısız");
     }
   } catch (err) {
-    log.textContent += `\n\n❌ ${(err as Error).message}`;
+    head.textContent = `Olmadı: ${(err as Error).message}`;
     $<HTMLButtonElement>("upload-go").disabled = false;
   }
 });
 
-const STAGE_TR: Record<string, string> = {
-  "depth + cameras": "derinlik ve kameralar (DA3)", "depth alignment": "derinlik hizalama",
-  "multi-view check": "çok görüş kontrolü", "room mesh": "oda modeli", "gaussian splats": "gaussian splat",
-  "pose refinement": "kamera iyileştirme", "solid-space map": "dolu alan haritası",
-  "view surface": "kapalı yüzey", "texture": "doku + AI tamamlama", "AI completion": "zemin/duvar AI tamamlama",
-  "room ≈": "bitiriliyor",
-};
-function fmtTime(s: number): string {
-  s = Math.max(0, Math.round(s));
-  return s < 60 ? `${s} sn` : `${Math.floor(s / 60)} dk ${String(s % 60).padStart(2, "0")} sn`;
-}
-
-// drag & drop: photos/video -> upload dialog, zip -> open
-const main = $("main");
-main.addEventListener("dragover", (e) => e.preventDefault());
-main.addEventListener("drop", async (e) => {
+// drag & drop onto the stage: photos/video -> new room, zip -> open, glb -> own model
+$("main").addEventListener("dragover", (e) => e.preventDefault());
+$("main").addEventListener("drop", async (e) => {
   e.preventDefault();
   const fs = [...(e.dataTransfer?.files ?? [])];
   const zip = fs.find((f) => f.name.toLowerCase().endsWith(".zip"));
-  if (zip) return openRoom(await loadRoomFromZip(zip, zip.name)).catch((err) => toast(err.message));
+  if (zip) return openZip(zip);
   const glb = fs.find((f) => /\.glb$/i.test(f.name));
   if (glb) return addCustomGlb(glb);
   if (fs.length) {
@@ -340,39 +394,118 @@ main.addEventListener("drop", async (e) => {
   }
 });
 
-// ------------------------------------------------------------------ products
+// ------------------------------------------------------------------ catalog
 
 let category = "";
+let query = "";
+const cardEls = new Map<string, HTMLElement>();
+
+const stageBadge = (p: Product) =>
+  p.stage === "retailer" || p.stage === "3d" ? `<span class="badge b3d">${icon("cube")}3D</span>`
+  : p.model_status === "running" || p.model_status === "queued" ? '<span class="badge bproxy"><i class="dot"></i>3D hazırlanıyor</span>'
+  : '<span class="badge bproxy">Önizleme</span>';
+
 function renderCatalog() {
   const cats = [...new Set(catalog.map((p) => p.category))];
+  if (category && !cats.includes(category)) category = "";
   $("cats").innerHTML = ["", ...cats].map((c) => `<button class="chip${c === category ? " on" : ""}" data-cat="${escapeHtml(c)}">${c ? escapeHtml(c) : "Tümü"}</button>`).join("");
   $("cats").querySelectorAll<HTMLButtonElement>(".chip").forEach((b) => (b.onclick = () => { category = b.dataset.cat ?? ""; renderCatalog(); }));
-  $("catalog").innerHTML = "";
-  for (const p of catalog) {
-    if (category && p.category !== category) continue;
+  const grid = $("catalog");
+  grid.innerHTML = "";
+  cardEls.clear();
+  const q = query.toLocaleLowerCase("tr");
+  const list = catalog.filter((p) => (!category || p.category === category) && (!q || `${p.name} ${p.category} ${p.site ?? ""}`.toLocaleLowerCase("tr").includes(q)));
+  if (!list.length) grid.innerHTML = `<div class="empty-cat">${q ? "Aramana uygun ürün bulunamadı." : "Bu kategoride ürün yok."}</div>`;
+  for (const p of list) {
     const card = document.createElement("div");
-    card.className = "card";
-    const [w, h, d] = p.size_m;
+    card.className = "pcard";
+    card.tabIndex = 0;
+    card.setAttribute("role", "button");
+    card.setAttribute("aria-label", `${p.name}, odaya ekle`);
     card.innerHTML = `
-      <div class="card-top"><b>${escapeHtml(p.name)}</b><span>${price(p)}</span></div>
-      <div class="dims">${fmt(w)} × ${fmt(d)} × ${fmt(h)}${p.placement === "surface" ? ' · <span class="tag">masa/tezgâh üstü</span>' : ""}</div>
-      <div class="row"><button class="accent add">Odaya ekle</button><a class="btn ar" href="/ar.html?p=${encodeURIComponent(p.id)}" target="_blank" title="Canlı AR">AR</a></div>`;
-    (card.querySelector(".add") as HTMLButtonElement).onclick = () => addProduct(p);
-    $("catalog").appendChild(card);
+      <div class="pcard-img"><img alt="" loading="lazy"><span class="ph"></span>
+        ${p.source === "url" ? `<span class="pcard-badge">${stageBadge(p)}</span>` : ""}
+        <button class="pcard-more" title="Ürün bilgisi" aria-label="Ürün bilgisi">${icon("info")}</button>
+        <span class="pcard-add">${icon("plus")}Odaya ekle</span></div>
+      <div class="pcard-body">
+        <span class="pcard-name" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
+        <span class="pcard-dims">${p.custom ? "Kendi modelin" : `${cm(p.size_m[0])} × ${cm(p.size_m[2])} × ${cm(p.size_m[1])} cm`}</span>
+        ${p.price_try ? `<span class="pcard-price">${price(p)}</span>` : ""}
+      </div>`;
+    const img = card.querySelector("img")!;
+    img.onload = () => card.querySelector(".ph")?.remove();
+    fillImg(img, p);
+    card.onclick = (e) => {
+      if ((e.target as HTMLElement).closest(".pcard-more")) return openProduct(p.id);
+      void addProduct(catalog.find((x) => x.id === p.id) ?? p);
+    };
+    card.onkeydown = (e) => { if (e.key === "Enter") void addProduct(p); };
+    cardEls.set(p.id, card);
+    grid.appendChild(card);
   }
+  markInRoom();
+}
+$<HTMLInputElement>("search").addEventListener("input", (e) => { query = (e.target as HTMLInputElement).value.trim(); renderCatalog(); });
+
+function markInRoom() {
+  const ids = new Set(stage.placed.map((p) => p.product.id));
+  for (const [id, el] of cardEls) el.classList.toggle("in-room", ids.has(id));
 }
 
-// with a mouse the new product sticks to the pointer until a click puts it down
+// tabs (catalog / in the room)
+function showTab(t: string) {
+  document.querySelectorAll<HTMLElement>(".tab").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
+  $("tab-catalog").hidden = t !== "catalog";
+  $("tab-inroom").hidden = t !== "inroom";
+}
+document.querySelectorAll<HTMLElement>(".tab").forEach((b) => (b.onclick = () => showTab(b.dataset.tab!)));
+document.querySelectorAll<HTMLElement>("[data-tab-go]").forEach((b) => (b.onclick = () => showTab(b.dataset.tabGo!)));
+
+function renderInRoom() {
+  const placed = stage.placed.filter((p) => p !== stage.carrying);
+  $("inroom-count").textContent = String(placed.length);
+  $("inroom-empty").hidden = !!placed.length;
+  $("inroom-total").hidden = $("clear-layout").hidden = !placed.length;
+  const list = $("inroom-list");
+  list.innerHTML = "";
+  let sum = 0;
+  for (const p of placed) {
+    sum += p.product.price_try ?? 0;
+    const b = document.createElement("button");
+    b.className = "inroom-item" + (p === stage.selected ? " on" : "");
+    b.innerHTML = `<img alt=""><span class="ii-text"><b>${escapeHtml(p.product.name)}</b><small>${dimsTxt(p.size)}</small></span>
+      ${p.red ? '<span class="warn-dot" title="Sığmıyor"></span>' : ""}<span class="ii-price">${price(p.product)}</span>`;
+    fillImg(b.querySelector("img")!, p.product);
+    b.onclick = () => stage.select(p);
+    list.appendChild(b);
+  }
+  $("inroom-sum").textContent = tl(sum);
+  markInRoom();
+}
+for (const ev of ["layout", "history", "carry", "fit"]) stage.addEventListener(ev, () => renderInRoom());
+
+$("clear-layout").onclick = () => {
+  if (!stage.placed.length || !confirm("Odadaki tüm ürünler kaldırılsın mı?")) return;
+  [...stage.placed].forEach((p) => stage.remove(p, false));
+  stage.saveLayout();
+};
+
+// ------------------------------------------------------------------ placing products
+
 const canHover = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
 
 async function addProduct(p: Product) {
-  if (!stage.room) return toast("Önce bir oda aç.");
-  stage.cancelCarry();  // a product that was still being carried is replaced
+  if (!stage.room) {
+    toast("Önce bir oda aç ya da yeni oda oluştur.");
+    return openUpload();
+  }
+  stage.cancelCarry();
+  document.body.classList.remove("shop-open");
   busy(true);
   try {
-    // not selected at first: selection only when the user clicks the product
-    const placed = await stage.add(p, undefined, { save: !canHover, select: false });
+    const placed = await stage.add(p, undefined, { save: !canHover, select: !canHover });
     if (placed && canHover) stage.startCarry(placed);
+    showCoach();
   } catch (e) {
     toast(`Model yüklenemedi: ${(e as Error).message}`);
   } finally {
@@ -382,261 +515,509 @@ async function addProduct(p: Product) {
 
 async function addCustomGlb(f: File) {
   const url = URL.createObjectURL(f);
-  const p: Product = { id: "custom-" + f.name, name: f.name.replace(/\.(glb|gltf)$/i, ""), category: "Özel", model: url, size_m: [0, 0, 0], custom: true };
+  const p: Product = { id: "custom-" + f.name, name: f.name.replace(/\.(glb|gltf)$/i, ""), category: "Kendi modellerim", model: url, size_m: [0, 0, 0], custom: true };
+  catalog = catalog.filter((x) => x.id !== p.id);
+  catalog.unshift(p);
+  renderCatalog();
   await addProduct(p);
-  toast("Kendi modelin eklendi. Ölçüleri dosyadaki birime (metre) göre gösterilir.");
 }
-
 $("glb-input").addEventListener("change", (e) => {
   const f = (e.target as HTMLInputElement).files?.[0];
-  if (f) addCustomGlb(f);
+  if (f) void addCustomGlb(f);
   (e.target as HTMLInputElement).value = "";
 });
 
-stage.addEventListener("select", (e) => {
-  const p = (e as CustomEvent<Placed | null>).detail;
-  $("sec-selected").hidden = !p;
+function showCoach() {
+  if (localStorage.getItem("oda3d.coach") === "1") return;
+  $("coach").hidden = false;
+}
+$("coach-close").onclick = () => {
+  $("coach").hidden = true;
+  localStorage.setItem("oda3d.coach", "1");
+};
+
+// ------------------------------------------------------------------ products from shop links
+
+function upsertCatalog(p: Product) {
+  const i = catalog.findIndex((c) => c.id === p.id);
+  if (i >= 0) catalog[i] = p;
+  else catalog.unshift(p);
+  renderCatalog();
+  if (openPid === p.id) renderProduct(p);
+}
+
+const pendingSwap = new Set<string>();
+async function swapPlaced(p: Product) {
+  if (!stage.room) return;
+  const skipped = await stage.replaceProduct(p);
+  if (skipped) pendingSwap.add(p.id);
+  renderInRoom();
+}
+stage.addEventListener("carry", (e) => {
+  if ((e as CustomEvent).detail) return;
+  for (const id of [...pendingSwap]) {
+    pendingSwap.delete(id);
+    const p = catalog.find((c) => c.id === id);
+    if (p) void swapPlaced(p);
+  }
+});
+
+const FAST_STEPS = ["Ürün sayfası okunuyor", "Ürün görselleri inceleniyor", "Arka plan siliniyor", "Önizleme modeli hazırlanıyor"];
+interface JobCard { el: HTMLElement; added: boolean; model?: string; autoAdd: boolean; timer?: number; done?: number }
+const jobs = new Map<string, JobCard>();
+
+function closeJob(jid: string) {
+  const c = jobs.get(jid);
+  if (!c) return;
+  clearTimeout(c.timer);
+  clearTimeout(c.done);
+  c.el.remove();
+  jobs.delete(jid);
+}
+
+function renderJob(jid: string, c: JobCard, job: ProductJob) {
+  const p = job.product ?? null;
+  const failed = job.status === "error";
+  const fastIdx = FAST_STEPS.indexOf(job.stage);
+  const ms = p?.model_status ?? job.model_status;
+  const site = (() => { try { return new URL(job.url).hostname.replace(/^www\./, ""); } catch { return ""; } })();
+  let body = "";
+  if (failed) body = `<div class="pjob-err">${escapeHtml(job.error ?? "Bu ürün okunamadı.")}</div>`;
+  else if (!p) body = `<div class="pbar"><i style="width:${fastIdx >= 0 ? 14 + fastIdx * 22 : 6}%"></i></div><div class="pjob-stage">${escapeHtml(job.stage || "Sırada")}</div>`;
+  else if (ms === "running" || ms === "queued") body = `<div class="pbar indet"><i></i></div><div class="pjob-stage">Odaya eklendi · gerçek 3D model hazırlanıyor, hazır olunca kendiliğinden yerine geçecek</div>`;
+  else if (ms === "done") body = `<div class="pjob-ok">${icon("check")} 3D model hazır</div>`;
+  else if (ms === "quota" || ms === "failed") body = `<div class="pjob-stage">Önizleme kullanılıyor. ${escapeHtml(p.model_note ?? "")}</div>`;
+  c.el.className = "pjob" + (failed ? " err" : "");
+  c.el.innerHTML = `
+    <div class="pjob-top">
+      ${p?.thumb ? `<img class="pthumb" src="${escapeHtml(p.thumb)}" alt="">` : '<div class="pthumb empty"></div>'}
+      <div><b>${escapeHtml(p?.name ?? "Ürün bilgileri alınıyor")}</b>
+        <small>${escapeHtml([p?.site ?? site, p ? price(p) : "", p ? dimsTxt(p.size_m) : ""].filter(Boolean).join(" · "))}</small></div>
+      <button class="icon-btn sm x" aria-label="Kapat">${icon("x")}</button>
+    </div>
+    ${body}
+    ${p ? `<div class="pjob-actions"><button class="btn outline detail">Ölçüler ve bilgi</button>${failed ? "" : '<button class="btn ghost-btn add">Tekrar ekle</button>'}</div>` : ""}`;
+  c.el.querySelector<HTMLButtonElement>(".x")!.onclick = () => closeJob(jid);
+  if (p) {
+    c.el.querySelector<HTMLButtonElement>(".detail")!.onclick = () => openProduct(p.id);
+    const add = c.el.querySelector<HTMLButtonElement>(".add");
+    if (add) add.onclick = () => addProduct(catalog.find((x) => x.id === p.id) ?? p);
+  }
+}
+
+/** Follows a product job: card in the panel, product into the room as soon as it is usable, 3D model swapped in later. */
+function trackProductJob(jid: string, autoAdd = true) {
+  let c = jobs.get(jid);
+  if (!c) {
+    const el = document.createElement("div");
+    $("link-jobs").prepend(el);
+    c = { el, added: false, autoAdd };
+    jobs.set(jid, c);
+  }
+  const card = c;
+  let fails = 0;
+  const tick = async () => {
+    let st: ProductJob;
+    try {
+      st = await productJob(jid);
+      fails = 0;
+    } catch {
+      if (++fails <= 20) card.timer = window.setTimeout(tick, 2000);
+      return;
+    }
+    if (!jobs.has(jid)) return;
+    renderJob(jid, card, st);
+    const p = st.product ?? null;
+    if (p && (st.status === "ready" || st.status === "done")) {
+      const known = catalog.find((x) => x.id === p.id);
+      const modelChanged = !known || known.model !== p.model;
+      upsertCatalog(p);
+      if (!card.added) {
+        card.added = true;
+        card.model = p.model;
+        const placed = stage.placed.filter((x) => x.product.id === p.id);
+        if (placed.length) {
+          if (placed.some((x) => x.product.model !== p.model)) await swapPlaced(p);
+        } else if (card.autoAdd && stage.room) {
+          await addProduct(p);
+          toast(`${p.name.slice(0, 48)} gerçek ölçüsünde eklendi. Yerleştirmek istediğin yere tıkla.`, 6000);
+        } else if (card.autoAdd) {
+          toast(`${p.name.slice(0, 48)} ürünlerine eklendi. Bir oda açınca yerleştirebilirsin.`, 6000);
+        }
+      } else if (modelChanged && card.model !== p.model) {
+        card.model = p.model;
+        await swapPlaced(p);
+        if (p.model_status === "done") toast(`${p.name.slice(0, 48)}: gerçek 3D model hazır ve odadaki önizlemenin yerine geçti.`, 5000);
+      }
+      if (p.model_status === "done" && !card.done) card.done = window.setTimeout(() => closeJob(jid), 9000);
+    }
+    const active = st.status === "queued" || st.status === "running" || st.status === "ready" || st.model_status === "queued" || st.model_status === "running";
+    if (active && st.status !== "error") card.timer = window.setTimeout(tick, st.status === "ready" ? 1500 : 700);
+  };
+  void tick();
+}
+
+$("link-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const inp = $<HTMLInputElement>("link-url");
+  const url = inp.value.trim();
+  if (!url) return inp.focus();
+  if (!/^(https?:\/\/)?[^\s/]+\.[^\s]+/.test(url)) return toast("Bu bir ürün linkine benzemiyor. Ürün sayfasının adresini kopyalayıp yapıştır.");
+  if (!hasServer) return toast("Linkten ürün eklemek için işlem sunucusu çalışmalı.");
+  const btn = $<HTMLButtonElement>("link-go");
+  btn.disabled = true;
+  try {
+    trackProductJob(await productFromUrl(url));
+    inp.value = "";
+    inp.blur();
+  } catch (err) {
+    toast((err as Error).message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+$<HTMLInputElement>("link-url").addEventListener("paste", () => {
+  setTimeout(() => {
+    const v = $<HTMLInputElement>("link-url").value.trim();
+    if (/^https?:\/\/\S+\.\S+/.test(v)) $("link-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  }, 0);
+});
+
+// ------------------------------------------------------------------ product detail
+
+const productDlg = $<HTMLDialogElement>("product-dlg");
+let openPid: string | null = null;
+productDlg.addEventListener("close", () => (openPid = null));
+productDlg.addEventListener("click", (e) => { if (e.target === productDlg) productDlg.close(); });
+
+function openProduct(pid: string) {
+  const p = catalog.find((c) => c.id === pid) ?? stage.placed.find((x) => x.product.id === pid)?.product;
   if (!p) return;
-  $("sel-name").innerHTML = `<b>${escapeHtml(p.product.name)}</b><br>${fmt(p.size.x)} × ${fmt(p.size.z)} × ${fmt(p.size.y)} <small>(G × D × Y)</small>`;
+  openPid = p.id;
+  renderProduct(p);
+  if (!productDlg.open) productDlg.showModal();
+}
+
+function renderProduct(p: Product) {
+  const linked = p.source === "url";
+  const est = p.dims?.estimated ?? {};
+  const [w, h, d] = p.size_m;
+  const v = (m: number) => (m ? Math.round(m * 1000) / 10 : "");
+  const estNames: Record<string, string> = { width: "genişlik", height: "yükseklik", depth: "derinlik" };
+  const estTxt = Object.keys(est).map((k) => estNames[k] ?? k);
+  const ms = p.model_status;
+  let status = "";
+  if (linked) {
+    if (ms === "done") status = `<span class="ok">${p.stage === "retailer" ? "Satıcının kendi 3D modeli" : "Gerçek 3D model"}</span>`;
+    else if (ms === "running" || ms === "queued") status = "<span>Gerçek 3D model hazırlanıyor. Hazır olunca odadaki önizlemenin yerine kendiliğinden geçer.</span>";
+    else if (ms === "quota" || ms === "failed") status = `<span class="warn">${escapeHtml(p.model_note || "3D model üretilemedi.")}</span>`;
+  }
+  const inRoom = stage.placed.some((x) => x.product.id === p.id);
+  $("product-body").innerHTML = `
+    <div class="pd">
+      <div class="pd-img"><img alt=""></div>
+      <div class="pd-body">
+        <div class="pd-top">
+          <div><div class="pd-site">${escapeHtml(linked ? p.site ?? "Mağaza" : p.custom ? "Kendi modelin" : p.category)}</div>
+            <h2>${escapeHtml(p.name)}</h2></div>
+          <button class="icon-btn close" aria-label="Kapat">${icon("x")}</button>
+        </div>
+        ${p.price_try ? `<div class="pd-price">${price(p)}</div>` : ""}
+        ${p.custom ? "" : `<div class="pd-dims">
+          <div class="pd-dims-head"><span>Ölçüler</span>${linked ? '<button class="link-btn apply" hidden>Kaydet</button>' : ""}</div>
+          <div class="dims-edit">
+            <label>Genişlik (cm)<input data-k="0" type="number" min="1" max="800" step="0.5" value="${v(w)}" class="${est.width ? "est" : ""}" ${linked ? "" : "readonly"}></label>
+            <label>Derinlik (cm)<input data-k="2" type="number" min="1" max="800" step="0.5" value="${v(d)}" class="${est.depth ? "est" : ""}" ${linked ? "" : "readonly"}></label>
+            <label>Yükseklik (cm)<input data-k="1" type="number" min="1" max="800" step="0.5" value="${v(h)}" class="${est.height ? "est" : ""}" ${linked ? "" : "readonly"}></label>
+          </div>
+          ${estTxt.length ? `<div class="dims-note">Sitede ${estTxt.join(", ")} bulunamadı, tahmin edildi. Biliyorsan düzelt, model hemen yeniden boyutlanır.</div>` : ""}
+        </div>`}
+        ${status ? `<div class="pd-status">${status}${ms === "quota" || ms === "failed" ? '<button class="link-btn retry">Yeniden dene</button>' : ""}</div>` : ""}
+        <div class="pd-actions">
+          <button class="btn primary add">${icon("plus")}${inRoom ? "Bir tane daha ekle" : "Odaya ekle"}</button>
+          ${linked && p.source_url ? `<a class="btn outline" href="${escapeHtml(p.source_url)}" target="_blank" rel="noopener">${icon("ext")}Mağazada gör</a>` : ""}
+          ${p.custom ? "" : `<a class="btn outline" href="/ar.html?p=${encodeURIComponent(p.id)}" target="_blank" title="Telefonda canlı AR">${icon("phone")}AR</a>`}
+        </div>
+        ${linked ? '<button class="link-btn danger-text del">Ürünü listeden sil</button>' : ""}
+      </div>
+    </div>`;
+  const body = $("product-body");
+  fillImg(body.querySelector("img")!, p);
+  body.querySelector<HTMLButtonElement>(".close")!.onclick = () => productDlg.close();
+  body.querySelector<HTMLButtonElement>(".add")!.onclick = () => { productDlg.close(); void addProduct(catalog.find((x) => x.id === p.id) ?? p); };
+  body.querySelector<HTMLButtonElement>(".del")?.addEventListener("click", async () => {
+    if (!confirm(`"${p.name}" silinsin mi?`)) return;
+    for (const q of stage.placed.filter((q) => q.product.id === p.id)) stage.remove(q);
+    await deleteProduct(p.id).catch(() => {});
+    catalog = catalog.filter((x) => x.id !== p.id);
+    renderCatalog();
+    productDlg.close();
+    toast("Ürün silindi.");
+  });
+  body.querySelector<HTMLButtonElement>(".retry")?.addEventListener("click", async (e) => {
+    const b = e.currentTarget as HTMLButtonElement;
+    b.disabled = true;
+    try {
+      trackProductJob((await regenerateProduct(p.id)).job, false);
+      toast("3D model yeniden hazırlanıyor.");
+    } catch (err) {
+      toast((err as Error).message);
+      b.disabled = false;
+    }
+  });
+  if (!linked) return;
+  const inputs = [...body.querySelectorAll<HTMLInputElement>(".dims-edit input")];
+  const apply = body.querySelector<HTMLButtonElement>(".apply")!;
+  inputs.forEach((i) => {
+    i.oninput = () => (apply.hidden = false);
+    i.onkeydown = (e) => { if (e.key === "Enter") apply.click(); };
+  });
+  apply.onclick = async () => {
+    const vals = [0, 1, 2].map((k) => Number(inputs.find((i) => i.dataset.k === String(k))!.value));
+    if (vals.some((x) => !(x >= 1 && x <= 800))) return toast("Ölçüler 1 ile 800 cm arasında olmalı.");
+    apply.disabled = true;
+    try {
+      const np = await patchProduct(p.id, { size_cm: vals });
+      upsertCatalog(np);
+      await swapPlaced(np);
+      toast(`Ölçüler güncellendi: ${vals[0]} × ${vals[2]} × ${vals[1]} cm.`);
+    } catch (err) {
+      toast((err as Error).message);
+      apply.disabled = false;
+    }
+  };
+}
+
+// ------------------------------------------------------------------ selected product toolbar
+
+const wrapDeg = (r: number) => Math.round((((-r * 180) / Math.PI + 540) % 360) - 180);  // clockwise on screen
+function syncSelBar(p: Placed | null) {
+  $("sel-bar").hidden = !p || !!stage.carrying;
+  document.body.classList.toggle("has-sel", !$("sel-bar").hidden);
+  if (!p) return;
+  $("sel-name").textContent = p.product.name;
+  $("sel-dims").textContent = `${dimsTxt(p.size)}${p.root.position.y > 0.01 ? ` · ${fmt(p.root.position.y)} yukarıda` : ""}`;
+  const deg = wrapDeg(p.root.rotation.y);
+  $("sel-rot-out").textContent = `${deg}°`;
+  $("dial-arrow").style.transform = `rotate(${deg}deg)`;
   const ar = $<HTMLAnchorElement>("sel-ar");
   ar.hidden = !!p.product.custom;
   ar.href = `/ar.html?p=${encodeURIComponent(p.product.id)}`;
-  const scaleRow = $("sel-scale-row");
-  scaleRow.hidden = !p.product.custom;
+  $("sel-scale-row").hidden = !p.product.custom;
   if (p.product.custom) {
-    const sc = $<HTMLInputElement>("sel-scale");
-    sc.value = String(p.modelScale);
+    $<HTMLInputElement>("sel-scale").value = String(p.modelScale);
     $("sel-scale-out").textContent = `${p.modelScale.toFixed(2)}×`;
   }
+}
+let selThumbFor = "";
+stage.addEventListener("select", (e) => {
+  const p = (e as CustomEvent<Placed | null>).detail;
+  if (p && selThumbFor !== p.product.id + p.product.model) {
+    selThumbFor = p.product.id + p.product.model;
+    fillImg($<HTMLImageElement>("sel-thumb"), p.product);
+  }
+  syncSelBar(p);
+  renderInRoom();
 });
-// custom GLB scale slider
+stage.addEventListener("selection-moved", (e) => syncSelBar((e as CustomEvent<Placed | null>).detail));
+stage.addEventListener("carry", () => syncSelBar(stage.selected));
+$("sel-close").onclick = () => stage.select(null);
+$("sel-detail").onclick = () => stage.selected && openProduct(stage.selected.product.id);
+
+// rotation dial: drag around it to turn the product (magnetic every 45°)
+{
+  const dial = $("dial");
+  let st: { cx: number; cy: number; a0: number; ry0: number } | null = null;
+  const ang = (e: PointerEvent) => Math.atan2(e.clientX - st!.cx, -(e.clientY - st!.cy));
+  dial.addEventListener("pointerdown", (e) => {
+    const p = stage.selected;
+    if (!p) return;
+    const r = dial.querySelector(".dial-face")!.getBoundingClientRect();
+    st = { cx: r.left + r.width / 2, cy: r.top + r.height / 2, a0: 0, ry0: p.root.rotation.y };
+    st.a0 = ang(e);
+    dial.setPointerCapture(e.pointerId);
+  });
+  dial.addEventListener("pointermove", (e) => {
+    if (!st || !stage.selected) return;
+    let deg = ((-(st.ry0) + (ang(e) - st.a0)) * 180) / Math.PI;  // clockwise degrees
+    const near = Math.round(deg / 45) * 45;
+    if (Math.abs(deg - near) < 5) deg = near;
+    stage.setRotation(stage.selected, (-deg * Math.PI) / 180, false);
+  });
+  const end = () => {
+    if (st) stage.saveLayout();
+    st = null;
+  };
+  dial.addEventListener("pointerup", end);
+  dial.addEventListener("pointercancel", end);
+}
+
 const scaleInput = $<HTMLInputElement>("sel-scale");
 scaleInput.addEventListener("input", () => {
   const f = Number(scaleInput.value);
   stage.setProductScale(stage.selected, f, false);
   $("sel-scale-out").textContent = `${f.toFixed(2)}×`;
-  if (stage.selected) {
-    const p = stage.selected;
-    $("sel-name").innerHTML = `<b>${escapeHtml(p.product.name)}</b><br>${fmt(p.size.x)} × ${fmt(p.size.z)} × ${fmt(p.size.y)} <small>(G × D × Y)</small>`;
-  }
+  syncSelBar(stage.selected);
 });
 scaleInput.addEventListener("change", () => { stage.saveLayout(); scaleInput.blur(); });
-// keep the rotation slider in sync with the selected product
-const rot = $<HTMLInputElement>("sel-rot");
-const wrapDeg = (r: number) => Math.round((((r * 180) / Math.PI + 540) % 360) - 180);
-stage.addEventListener("selection-moved", (e) => {
-  const p = (e as CustomEvent<Placed | null>).detail;
-  if (!p || document.activeElement === rot) return;
-  rot.value = String(wrapDeg(p.root.rotation.y));
-  $("sel-rot-out").textContent = `${rot.value}°`;
-});
-rot.addEventListener("input", () => {
-  if (stage.setRotation(stage.selected, (Number(rot.value) * Math.PI) / 180, false)) $("sel-rot-out").textContent = `${rot.value}°`;
-  else if (stage.selected) rot.value = String(wrapDeg(stage.selected.root.rotation.y));
-});
-rot.addEventListener("change", () => { stage.saveLayout(); rot.blur(); });
 
-$("rot-left").onclick = () => stage.rotateSelected(-15);
-$("rot-right").onclick = () => stage.rotateSelected(15);
+$("rot-left").onclick = () => stage.rotateSelected(15);
+$("rot-right").onclick = () => stage.rotateSelected(-15);
 $("up").onclick = () => stage.nudgeHeight(0.05);
 $("down").onclick = () => stage.nudgeHeight(-0.05);
 function dropSelected() {
   const y = stage.dropToSurface();
   if (y === null) return;
-  toast(y > 0 ? `Altındaki yüzeye oturtuldu (${(y * 100).toFixed(0)} cm yükseklikte).` : "Zemine oturtuldu.");
+  toast(y > 0 ? `Altındaki yüzeye oturtuldu (${fmt(y)} yükseklikte).` : "Zemine oturtuldu.");
 }
 $("drop").onclick = dropSelected;
 function toWall() {
-  if (!(stage.physics.ready || stage.physics.hasVolume)) return toast("Oda geometrisi henüz yüklenmedi.");
-  if (!stage.pushToWall()) toast("Arkasında 3 m içinde duvar/eşya bulunamadı.");
+  if (!(stage.physics.ready || stage.physics.hasVolume)) return toast("Oda geometrisi henüz yükleniyor.");
+  if (!stage.pushToWall()) toast("Arkasında 3 m içinde duvar ya da eşya bulunamadı.");
 }
 $("to-wall").onclick = toWall;
 $("del").onclick = () => stage.selected && stage.remove(stage.selected);
 $("dup").onclick = () => stage.duplicate();
-let lastNofit: Placed | null = null;  // its warning must not be replaced by the carry hint
+
+let lastNofit: Placed | null = null;
+let carried: Placed | null = null;
 stage.addEventListener("carry", (e) => {
   const p = (e as CustomEvent<Placed | null>).detail;
+  // just put down: select it, so the turn ring and the toolbar are right there
+  if (!p && carried && stage.placed.includes(carried)) stage.select(carried);
+  carried = p;
   if (p && p === lastNofit) return;
-  if (p) toast(`${p.product.name}: fareyle gezdir, yerleştirmek için tıkla · Q/E döndür · Esc iptal`, 6000);
+  if (p) toast(`Yerleştirmek istediğin yere tıkla · Q / E ile döndür · Esc ile vazgeç`, 5000);
   else if (!lastNofit) $("toast").hidden = true;
   lastNofit = null;
 });
 stage.addEventListener("nofit", (e) => {
   const { p, elsewhere } = (e as CustomEvent<{ p: Placed; elsewhere: boolean }>).detail;
   lastNofit = p;
-  const dims = `${fmt(p.size.x)} × ${fmt(p.size.z)} × ${fmt(p.size.y)}`;
   toast(elsewhere
-    ? `${p.product.name} (${dims}) bu fotoğrafta görünen boş alana sığmıyor (kırmızı). Odanın başka bir yerine sığıyor: ${stage.has3d ? "başka fotoğrafa geç ya da 3D/Plan görünümünde taşı." : "başka fotoğrafa geç."}`
-    : `🔴 ${p.product.name} (${dims}) bu ODAYA SIĞMIYOR: boş zeminin hiçbir yerine (0° / 90°) girmiyor. Kırmızı silüeti gezdirip bakabilir, Esc ile iptal edebilirsin.`, 8000);
+    ? `${p.product.name} (${dimsTxt(p.size)}) bu fotoğrafta görünen boş alana sığmıyor. Odanın başka bir yerine sığıyor: ${stage.has3d ? "başka fotoğrafa geç ya da 3D görünümde taşı." : "başka fotoğrafa geç."}`
+    : `${p.product.name} (${dimsTxt(p.size)}) bu odada boş bir yere sığmıyor. Kırmızı silüeti gezdirip bakabilir, Esc ile vazgeçebilirsin.`, 8000);
 });
 
-// realistic placement toggle (also in Tools) + red-silhouette status
-function syncRealistic(on: boolean) {
-  $<HTMLInputElement>("t-walls").checked = on;
-  const b = $("realistic");
-  b.classList.toggle("on", on);
-  b.innerHTML = `🧱 Gerçekçi yerleşim: <b>${on ? "Açık" : "Kapalı"}</b>`;
-}
-$("realistic").onclick = () => stage.setCollisions(!stage.collisions);
-stage.addEventListener("collisions", (e) => syncRealistic((e as CustomEvent<boolean>).detail));
+stage.addEventListener("collisions", (e) => ($<HTMLInputElement>("t-walls").checked = (e as CustomEvent<boolean>).detail));
 stage.addEventListener("fit", (e) => {
   const bad = (e as CustomEvent<Placed[]>).detail;
-  const names = [...new Set(bad.map((p) => p.product.name))].join(", ");
-  const badge = $("fit-badge");
-  badge.hidden = !bad.length;
-  badge.textContent = bad.length ? `🔴 Sığmıyor: ${names} — duvara/eşyaya giriyor` : "";
+  const names = [...new Set(bad.map((p) => p.product.name))];
+  $("fit-badge").hidden = !bad.length;
+  $("fit-badge").textContent = bad.length ? `${names.length > 1 ? `${names.length} ürün` : names[0]} duvara ya da eşyaya giriyor` : "";
   const sel = stage.selected;
-  const w = $("fit-warn");
-  w.hidden = !(sel && sel.red);
-  w.textContent = sel && sel.red ? "Bu ürün bir duvara, dolaba, eşyaya ya da başka bir ürüne giriyor. Taşı, döndür ya da \"⇥ Duvara yasla\" / \"⤓ Yüzeye oturt\" kullan." : "";
+  $("fit-warn").hidden = !(sel && sel.red) || !!stage.carrying;
+  $("fit-warn").textContent = "Bu ürün bir duvara, eşyaya ya da başka bir ürüne giriyor. Taşı, döndür ya da «Duvara» / «Oturt» kullan.";
 });
 let blockedToast = 0;
 stage.addEventListener("drop-refused", (e) => {
   const p = (e as CustomEvent<Placed>).detail;
   blockedToast = performance.now();
-  toast(`${p.product.name} buraya sığmıyor: bir duvara/eşyaya çarpıyor (kırmızı çerçeve). Biraz kaydırıp tekrar tıkla, Esc ile iptal et ya da «🧱 Gerçekçi yerleşim»i kapat.`, 6000);
+  toast(`${p.product.name} buraya sığmıyor (kırmızı çerçeve). Biraz kaydırıp tekrar tıkla ya da Esc ile vazgeç.`, 5000);
 });
-
 stage.addEventListener("blocked", () => {
   if (performance.now() - blockedToast < 4000) return;
   blockedToast = performance.now();
-  toast("Duvar modu: ürün duvara / eşyaya / başka ürüne çarpıyor. Kapatmak için «🧱 Gerçekçi yerleşim» düğmesi.");
+  toast("Ürün duvara ya da bir eşyaya çarpıyor. Ayarlar'dan «Gerçekçi yerleşim»i kapatabilirsin.");
 });
 
 // undo / redo
-async function undo() { await stage.undo(); }
-async function redo() { await stage.redo(); }
+const undo = () => stage.undo();
+const redo = () => stage.redo();
 $("undo").onclick = undo;
 $("redo").onclick = redo;
 stage.addEventListener("history", () => {
   $<HTMLButtonElement>("undo").disabled = !stage.canUndo();
   $<HTMLButtonElement>("redo").disabled = !stage.canRedo();
 });
-$<HTMLInputElement>("t-walls").onchange = (e) => stage.setCollisions((e.target as HTMLInputElement).checked);
-$<HTMLInputElement>("t-clear").onchange = (e) => stage.setClearance((e.target as HTMLInputElement).checked);
-$("clear-layout").onclick = () => {
-  if (!stage.placed.length) return;
-  if (!confirm("Odadaki tüm ürünler kaldırılsın mı?")) return;
-  // Remove all without per-item commits, then commit once (single undo step)
-  [...stage.placed].forEach((p) => stage.remove(p, false));
-  stage.saveLayout();
-};
 
 window.addEventListener("keydown", (e) => {
   if ((e.target as HTMLElement).closest("input, textarea, select, dialog")) return;
   const k = e.key.toLowerCase();
-  if ((e.ctrlKey || e.metaKey) && k === "z") { e.preventDefault(); return e.shiftKey ? redo() : undo(); }
-  if ((e.ctrlKey || e.metaKey) && k === "y") { e.preventDefault(); return redo(); }
+  if ((e.ctrlKey || e.metaKey) && k === "z") { e.preventDefault(); void (e.shiftKey ? redo() : undo()); return; }
+  if ((e.ctrlKey || e.metaKey) && k === "y") { e.preventDefault(); void redo(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === "Delete" || e.key === "Backspace") stage.selected && stage.remove(stage.selected);
-  else if (k === "q") stage.rotateSelected(-15);
-  else if (k === "e") stage.rotateSelected(15);
+  else if (k === "q") stage.rotateSelected(15);
+  else if (k === "e") stage.rotateSelected(-15);
   else if (e.key === "PageUp") { e.preventDefault(); stage.nudgeHeight(0.05); }
   else if (e.key === "PageDown") { e.preventDefault(); stage.nudgeHeight(-0.05); }
   else if (k === "g") dropSelected();
   else if (k === "b") stage.selected && toWall();
-  else if (k === "d") setView(stage.view === "photo" ? "depth" : stage.view === "depth" ? "blend" : "photo");
+  else if (k === "d" && stage.mode === "photo") setView(stage.view === "photo" ? "depth" : stage.view === "depth" ? "blend" : "photo");
   else if (k === "h") toggleBeforeAfter();
   else if (e.key === "ArrowRight" && stage.mode === "photo") stage.showPhoto(stage.photoIndex + 1);
   else if (e.key === "ArrowLeft" && stage.mode === "photo") stage.showPhoto(stage.photoIndex - 1);
   else if (e.key === "Escape" && stage.carrying) stage.cancelCarry();
-  else if (e.key === "Escape") { stage.select(null); if (stage.measuring) toggleMeasure(false); }
+  else if (e.key === "Escape") { stage.select(null); closePopovers(); }
 });
 
-// ------------------------------------------------------------------ views & tools
+// ------------------------------------------------------------------ photo / 3D
 
-function syncMode3dButton() {
-  const btn = $<HTMLButtonElement>("mode3d");
-  const has3d = stage.has3d;
-  btn.disabled = !has3d;
-  btn.title = has3d ? "3D genel bakış" : "Bu oda yalnızca Fotoğraf Modu ile oluşturuldu";
-  if (!has3d) {
-    btn.classList.remove("on");
-    $("plan").hidden = true;
-    $("markers").hidden = true;
-    $("aifill").hidden = true;
-    $("look3d").hidden = true;
-    $("blind-add").hidden = true;
-  }
+function syncModeUI() {
+  const d3 = stage.mode === "3d" && stage.has3d;
+  document.body.classList.toggle("mode-3d", d3);
+  document.querySelectorAll<HTMLButtonElement>("#mode-seg button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.mode === (d3 ? "3d" : "photo"));
+    if (b.dataset.mode === "3d") {
+      b.disabled = !stage.has3d;
+      b.title = stage.has3d ? "Odayı 3D gez" : "Bu oda yalnızca fotoğraf modunda oluşturuldu";
+    }
+  });
+  $("view3d-tools").hidden = !d3;
+  $("aifill").hidden = !d3 || !stage.look.hasFill;
+  $("aifill").classList.toggle("on", stage.look.fillOn);
+  $("markers").classList.toggle("on", stage.markersShown);
+  if (d3) syncLook3d();
+  markThumb();
+  updateLegend();
 }
+stage.addEventListener("mode", syncModeUI);
+document.querySelectorAll<HTMLButtonElement>("#mode-seg button").forEach((b) => (b.onclick = () => {
+  if (b.dataset.mode === "3d") {
+    if (!stage.has3d) return toast("Bu oda yalnızca fotoğraf modunda oluşturuldu.");
+    if (stage.mode !== "3d") {
+      stage.setMode("3d");
+      stage.frame3d();
+    }
+  } else if (stage.mode !== "photo") {
+    void stage.showPhoto(stage.photoIndex);
+  }
+}));
 
 $("prev").onclick = () => stage.showPhoto(stage.photoIndex - 1);
 $("next").onclick = () => stage.showPhoto(stage.photoIndex + 1);
-// 3D stays 3D; the photo strip (thumbnails, ‹ ›) or a photo point (ball) goes back to a photo
-$("mode3d").onclick = () => {
-  if (!stage.has3d) {
-    toast("Bu oda yalnızca Fotoğraf Modu ile oluşturuldu.", 3500);
-    return;
-  }
-  if (stage.mode === "3d") {
-    toast("3D görünümdesin. Fotoğrafa dönmek için alttaki bir fotoğrafa ya da 3D'deki bir topa tıkla.", 3500);
-    return;
-  }
-  stage.setMode("3d");
-  stage.frame3d();
-};
 $("plan").onclick = () => stage.frame3d(true);
 $("aifill").onclick = () => {
   stage.look.setFill(!stage.look.fillOn);
   $("aifill").classList.toggle("on", stage.look.fillOn);
-  toast(stage.look.fillOn
-    ? "Görünmeyen zemin, duvarlar ve eşyaların eksik yüzleri fotoğraflara göre tamamlandı. Tahmini yerler ölçüm ve yerleşimde kullanılmaz (Kör noktalar görünümünde mor)."
-    : "Yapay zekâ tamamlaması kapalı: yalnızca fotoğraflardan gelen gerçek veri.", 4500);
+  toast(stage.look.fillOn ? "Görünmeyen yüzeyler fotoğraflara göre tamamlandı (tahmini yerler ölçüme katılmaz)." : "Yalnızca fotoğraflardan gelen gerçek veri gösteriliyor.", 4000);
 };
 $("markers").onclick = () => {
   stage.setMarkersShown(!stage.markersShown);
   $("markers").classList.toggle("on", stage.markersShown);
-  toast(stage.markersShown ? "Fotoğraf noktaları açık: bir topa tıklayınca o fotoğrafa geçer." : "Fotoğraf noktaları gizlendi: 3D'de serbestçe gezebilirsin.", 3500);
 };
-
-// 3D look: baked photo texture / blind spots / Gaussian splat
 function syncLook3d() {
   const meta = stage.room?.meta;
-  const seg = $("look3d");
-  seg.querySelector<HTMLElement>('[data-look="splat"]')!.hidden = !meta?.splat;
-  seg.querySelectorAll<HTMLElement>("button").forEach((b) => b.classList.toggle("on", b.dataset.look === stage.look.look));
-  // blind-spot view: the way to fix them right there (re-processes the room with the new photos)
-  $("blind-add").hidden = !(stage.look.look === "coverage" && !seg.hidden && stage.room?.id.startsWith("srv:"));
+  $("look3d").querySelector<HTMLElement>('[data-look="splat"]')!.hidden = !meta?.splat;
+  $("look3d").querySelectorAll<HTMLElement>("button").forEach((b) => b.classList.toggle("on", b.dataset.look === stage.look.look));
+  $("blind-add").hidden = !(stage.look.look === "coverage" && stage.room?.id.startsWith("srv:"));
 }
 $("blind-add").onclick = () => $("add-photos").click();
-$("look3d").querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
-  b.onclick = async () => {
-    const l = b.dataset.look as "texture" | "coverage" | "splat";
-    const meta = stage.room?.meta;
-    if (l !== "splat" && !meta?.texture) {
-      toast("Bu odanın dokusu henüz hazır değil (eski sürümle yapılmış). Sunucu yeniden başlatıldığında arka planda hazırlanır.", 6000);
-    }
-    busy(true);
-    try {
-      await stage.setLook(l);
-    } finally {
-      busy(false);
-    }
-    if (l === "coverage" && meta?.texture) {
-      const seen = Math.round(meta.texture.seen_fraction * 100);
-      toast(`Odanın yüzeyinin %${seen}'ini en az bir fotoğraf görüyor. Turuncu zemin ve turuncu görünen delikler hiçbir fotoğrafın görmediği yerler; sarımsı yüzeyleri tek fotoğraf görmüş.${stage.look.hasFill && stage.look.fillOn ? " Mor yerler tahminle tamamlanan zemin, duvar ve eşya yüzleri." : ""} Bu yerlere bakan fotoğrafları \"📷 Bu odaya fotoğraf ekle\" ile ekle.`, 9000);
-    }
-    syncLook3d();
-  };
-});
-stage.addEventListener("mode", (e) => {
-  const m = (e as CustomEvent<string>).detail;
-  const d3 = m === "3d" && stage.has3d;
-  syncMode3dButton();
-  $("plan").hidden = !d3;
-  $("markers").hidden = !d3;
-  $("aifill").hidden = !d3 || !stage.look.hasFill;
-  $("aifill").classList.toggle("on", stage.look.fillOn);
-  $("mode3d").classList.toggle("on", d3);
-  $("markers").classList.toggle("on", stage.markersShown);
-  $("look3d").hidden = !d3;
-  if (d3) syncLook3d();
-  else $("blind-add").hidden = true;
-  $("view-seg").classList.toggle("disabled", m !== "photo");
-  updateLegend();
-});
-
-// ------------------------------------------------------------------ view: photo / depth / blend
+$("look3d").querySelectorAll<HTMLButtonElement>("button").forEach((b) => (b.onclick = async () => {
+  const l = b.dataset.look as "texture" | "coverage" | "splat";
+  busy(true);
+  try {
+    await stage.setLook(l);
+  } finally {
+    busy(false);
+  }
+  const meta = stage.room?.meta;
+  if (l === "coverage" && meta?.texture) {
+    toast(`Odanın %${Math.round(meta.texture.seen_fraction * 100)}'i fotoğraflarda görünüyor. Turuncu yerleri hiçbir fotoğraf görmedi; o yönlere bakan fotoğraflar ekleyebilirsin.`, 7000);
+  }
+  syncLook3d();
+}));
 
 function setView(v: "photo" | "depth" | "blend") {
   stage.setView(v);
@@ -647,15 +1028,13 @@ document.querySelectorAll<HTMLButtonElement>("#view-seg button").forEach((b) => 
 function updateLegend() {
   const show = stage.view !== "photo" && stage.mode === "photo" && !!stage.room;
   $("legend").hidden = !show;
-  if (!show) return;
-  const r = stage.depthRangeNow();
+  const r = show ? stage.depthRangeNow() : null;
   if (!r) return;
-  $("lg-near").textContent = `yakın ${r[0].toFixed(1)} m`;
-  $("lg-far").textContent = `${r[1].toFixed(1)} m uzak`;
+  $("lg-near").textContent = `${r[0].toFixed(1)} m`;
+  $("lg-far").textContent = `${r[1].toFixed(1)} m`;
 }
 stage.addEventListener("photo", updateLegend);
 
-// distance / height readout under the pointer (depth views and while measuring)
 const probeEl = $("probe");
 $("stage").addEventListener("pointermove", (e) => {
   if (stage.view === "photo" && !stage.measuring) return void (probeEl.hidden = true);
@@ -664,16 +1043,23 @@ $("stage").addEventListener("pointermove", (e) => {
   probeEl.hidden = false;
   probeEl.style.left = `${r.x}px`;
   probeEl.style.top = `${r.y}px`;
-  probeEl.textContent = `${r.dist.toFixed(2)} m uzakta · zeminden ${Math.max(0, r.height * 100).toFixed(0)} cm`;
+  probeEl.textContent = `${r.dist.toFixed(2)} m uzakta · yerden ${Math.max(0, r.height * 100).toFixed(0)} cm`;
 });
 $("stage").addEventListener("pointerleave", () => (probeEl.hidden = true));
+$("stage").addEventListener("click", (e) => {
+  const i = stage.pickMarker(e);
+  if (i !== null) stage.showPhoto(i);
+});
 
 let hidden = false;
 function toggleBeforeAfter() {
   hidden = !hidden;
   stage.setProductsVisible(!hidden);
-  $("before-after").classList.toggle("on", hidden);
-  if (hidden) toast("Ürünler gizlendi (odanın şu anki hâli). Tekrar bas: ürünlerle.", 2500);
+  const b = $("before-after");
+  b.classList.toggle("on", hidden);
+  b.innerHTML = icon(hidden ? "eyeoff" : "eye");
+  b.title = hidden ? "Ürünleri göster (H)" : "Önce / Sonra (H)";
+  if (hidden) toast("Odanın şu anki hâli. Ürünleri geri getirmek için tekrar bas.", 2500);
 }
 $("before-after").onclick = toggleBeforeAfter;
 
@@ -701,28 +1087,30 @@ try {
   if (saved) stage.setLight(saved);
 } catch { /* ignore */ }
 syncLightInputs();
-$("stage").addEventListener("click", (e) => {
-  const i = stage.pickMarker(e);
-  if (i !== null) stage.showPhoto(i);
-});
 
+// measure
 function toggleMeasure(on = !stage.measuring) {
   stage.setMeasuring(on);
   $("measure").classList.toggle("on", on);
   $("measure-box").hidden = !on;
-  $("measure-out").textContent = "İki noktaya dokun (ör. bir dolabın iki kenarı).";
+  $("measure-out").textContent = "İki noktaya dokun";
 }
-$("measure").onclick = () => toggleMeasure();
+$("measure").onclick = () => {
+  const on = !stage.measuring;
+  closePopovers(on ? "measure-box" : undefined);
+  toggleMeasure(on);
+};
+$("measure-close").onclick = () => toggleMeasure(false);
 stage.addEventListener("measure", (e) => {
   const d = (e as CustomEvent<number | null>).detail;
-  $("measure-out").textContent = d ? `Ölçülen: ${(d * 100).toFixed(1)} cm` : "İkinci noktaya dokun.";
+  $("measure-out").textContent = d ? `${(d * 100).toFixed(1)} cm` : "İkinci noktaya dokun";
 });
 $("calibrate").onclick = () => {
   const d = stage.measured();
   const real = parseFloat($<HTMLInputElement>("real-cm").value) / 100;
   if (!d || !(real > 0)) return toast("Önce iki nokta ölç ve gerçek uzunluğu yaz.");
   const s = (stage.scale * real) / d;
-  if (s < 0.5 || s > 2) return toast("Bu düzeltme çok büyük (×" + s.toFixed(2) + "); ölçümü kontrol et.");
+  if (s < 0.5 || s > 2) return toast(`Bu düzeltme çok büyük (×${s.toFixed(2)}); ölçümü kontrol et.`);
   stage.setCalibration(s);
   renderInfo(stage.room!);
   updateLegend();
@@ -731,6 +1119,7 @@ $("calibrate").onclick = () => {
 $("calib-reset").onclick = () => {
   stage.setCalibration(1);
   renderInfo(stage.room!);
+  toast("Ölçek otomatik değere döndü.");
 };
 
 $("snapshot").onclick = async () => {
@@ -738,16 +1127,71 @@ $("snapshot").onclick = async () => {
   if (!blob) return;
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  const tag = stage.mode === "3d" ? "3d" : String(stage.photoIndex + 1);
-  a.download = `oda3d-${stage.room?.meta.name ?? "oda"}-${tag}.png`;
+  a.download = `oda3d-${stage.room?.meta.name ?? "oda"}-${stage.mode === "3d" ? "3d" : stage.photoIndex + 1}.png`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-  toast("Ekran görüntüsü PNG olarak indirildi.");
+  toast("Görüntü PNG olarak indirildi.");
 };
 
-function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+// ------------------------------------------------------------------ settings drawer
+
+const settingsDlg = $<HTMLDialogElement>("settings-dlg");
+$("settings-btn").onclick = () => {
+  closePopovers();
+  const code = `(()=>{const s=${JSON.stringify(location.origin)};const u=location.href;fetch(s+'/api/products/from-page',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u,html:document.documentElement.outerHTML})}).then(r=>r.json()).then(j=>{window.open(s+(j.job?'/?product_job='+j.job:'/?product_url='+encodeURIComponent(u)),'oda3d')}).catch(()=>window.open(s+'/?product_url='+encodeURIComponent(u),'oda3d'))})()`;
+  $<HTMLAnchorElement>("bookmarklet").href = "javascript:" + encodeURIComponent(code);
+  if (hasServer) void refreshProviders();
+  settingsDlg.showModal();
+};
+$("settings-close").onclick = () => settingsDlg.close();
+settingsDlg.addEventListener("click", (e) => { if (e.target === settingsDlg) settingsDlg.close(); });
+$("bookmarklet").addEventListener("click", (e) => { e.preventDefault(); toast("Bu düğmeyi yer imleri çubuğuna sürükle; ürün sayfasındayken tıkla."); });
+$<HTMLInputElement>("t-walls").onchange = (e) => stage.setCollisions((e.target as HTMLInputElement).checked);
+$<HTMLInputElement>("t-clear").onchange = (e) => stage.setClearance((e.target as HTMLInputElement).checked);
+
+const KEY_IDS = ["HF_TOKEN", "ODA3D_COLAB_URL", "TRIPO_API_KEY", "MESHY_API_KEY", "FAL_KEY"];
+for (const k of KEY_IDS) {
+  const i = $<HTMLInputElement>("key-" + k);
+  i.dataset.ph = i.placeholder;
 }
+async function refreshProviders() {
+  try {
+    const pv = await getProviders();
+    $("prov-status").innerHTML = `<b>Şu anki sıra</b><br>${pv.order.length ? pv.order.map((n, i) => `${i + 1}. ${escapeHtml(n)}`).join("<br>") : "—"}`
+      + (pv.local ? "" : "<br><small>Bu bilgisayarda üretim için Hunyuan3D-2mini kurulu değil (README).</small>");
+    for (const k of KEY_IDS) {
+      const i = $<HTMLInputElement>("key-" + k);
+      i.value = "";
+      i.placeholder = pv.keys[k] ? "Kayıtlı ✓ (silmek için - yaz)" : i.dataset.ph ?? "";
+    }
+  } catch {
+    $("prov-status").textContent = "Sunucuya ulaşılamadı.";
+  }
+}
+$("prov-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body: Record<string, string> = {};
+  for (const k of KEY_IDS) {
+    const v = $<HTMLInputElement>("key-" + k).value.trim();
+    if (v) body[k] = v === "-" ? "" : v;
+  }
+  try {
+    await saveProviderKeys(body);
+    await refreshProviders();
+    toast("Kaydedildi.");
+  } catch (err) {
+    toast((err as Error).message);
+  }
+});
+
+// mobile: product sheet
+$("shop-toggle").onclick = () => document.body.classList.toggle("shop-open");
+$("fab-shop").onclick = () => document.body.classList.add("shop-open");
+document.addEventListener("pointerdown", (e) => {  // tap outside the sheet closes it
+  if (document.body.classList.contains("shop-open") && !(e.target as HTMLElement).closest(".shop, #shop-toggle, #fab-shop, dialog")) {
+    document.body.classList.remove("shop-open");
+  }
+});
 
 // ------------------------------------------------------------------ start
 
@@ -755,11 +1199,19 @@ function escapeHtml(s: string): string {
   setRoomUI(false);
   try {
     catalog = await loadCatalog();
-    renderCatalog();
   } catch (e) {
     toast(`Ürün kataloğu yüklenemedi: ${(e as Error).message}`);
   }
+  catalog = [...(await loadServerProducts()), ...catalog];
+  $<HTMLInputElement>("link-url").value = "";
+  renderCatalog();
+  renderInRoom();
   await refreshRooms();
-  const q = new URLSearchParams(location.search).get("room");
-  if (q && hasServer) void openServerRoom(q);
+  const params = new URLSearchParams(location.search);
+  const pj = params.get("product_job"), pu = params.get("product_url");
+  const q = params.get("room") ?? (pj || pu ? localStorage.getItem("oda3d.lastRoom") : null);
+  if (q && hasServer) await openServerRoom(q);
+  if (pj && hasServer) trackProductJob(pj);
+  else if (pu && hasServer) productFromUrl(pu).then((j) => trackProductJob(j)).catch((e) => toast((e as Error).message));
+  if (pj || pu) history.replaceState(null, "", currentSlug() ? `?room=${encodeURIComponent(currentSlug())}` : location.pathname);
 })();

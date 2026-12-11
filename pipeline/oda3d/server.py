@@ -12,6 +12,18 @@ Endpoints
     GET  /api/jobs/{id}           status: queued | running | done | error, log, room
     DELETE /api/rooms/{slug}      moves the room to the trash folder
     /photorooms/<slug>/...        room files (room.json, photos, depth, room.glb)
+
+  Products from a shop link (oda3d/product):
+    POST /api/products/from-url   {url, size_cm?} -> {job}; product usable in seconds (stand-in model),
+                                  the true-to-scale 3D model follows in the background
+    POST /api/products/from-page  {url, html} -> {job} (the "Oda3D'ye ekle" bookmark: page sent by the browser)
+    GET  /api/products            products made from links
+    GET  /api/products/jobs/{id}  job status (stage, log, product)
+    PATCH /api/products/{id}      {size_cm: [w, h, d]} and/or {name}: corrected size -> rescaled models
+    POST /api/products/{id}/regenerate   try the 3D model again
+    DELETE /api/products/{id}
+    GET/POST /api/products/providers     3D providers status / save API keys (HF_TOKEN, TRIPO_API_KEY, ...)
+    /userproducts/<id>/...        product files (model.glb, proxy.glb, images/thumb.jpg)
     /                             built web app (web/dist), if present
 """
 
@@ -30,13 +42,14 @@ import uuid
 from pathlib import Path
 
 # FastAPI resolves (string) annotations from module globals, so import these here
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("ODA3D_DATA", ROOT / "data"))
 ROOMS = DATA / "photorooms"
 UPLOADS = DATA / "uploads"
 TRASH = DATA / "trash"
+PRODUCTS = DATA / "products"
 WEB_DIST = ROOT / "web" / "dist"
 MAX_FILES = 40
 MAX_BYTES = 1_500_000_000  # per request
@@ -263,7 +276,7 @@ def create_app():
     from fastapi.middleware.gzip import GZipMiddleware
     from fastapi.staticfiles import StaticFiles
 
-    for d in (ROOMS, UPLOADS, TRASH):
+    for d in (ROOMS, UPLOADS, TRASH, PRODUCTS):
         d.mkdir(parents=True, exist_ok=True)
     # a separate process: the heavy numpy work must not starve the request handling (GIL) - a busy
     # server answered /api/health too late and the app showed "server is off"
@@ -277,6 +290,18 @@ def create_app():
     app = FastAPI(title="oda3d")
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
     app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=5)  # depth maps shrink ~2x
+
+    @app.middleware("http")
+    async def private_network(request: Request, call_next):
+        """The bookmark posts from a shop page (https) to this local server: Chrome asks first."""
+        resp = await call_next(request)
+        if request.headers.get("access-control-request-private-network"):
+            resp.headers["Access-Control-Allow-Private-Network"] = "true"
+        return resp
+
+    from .product.service import KEY_NAMES, ProductService, save_keys
+
+    products = ProductService(PRODUCTS, DATA, gpu_lock=gpu_lock)
 
     @app.get("/api/health")
     def health():
@@ -380,6 +405,87 @@ def create_app():
         shutil.move(str(src), str(TRASH / f"{src.name}-{int(time.time())}"))  # recoverable
         return {"ok": True}
 
+    # ---------------------------------------------------------------- products from shop links
+
+    def _valid_url(url: str) -> str:
+        url = (url or "").strip()
+        if not re.match(r"^(https?://)?[\w.-]+\.[a-z]{2,}(/|$)", url, re.I) or len(url) > 2000:
+            raise HTTPException(400, "Geçerli bir ürün linki gir (https://...)")
+        return url
+
+    @app.post("/api/products/from-url")
+    def product_from_url(payload: dict = Body(...)):
+        url = _valid_url(payload.get("url", ""))
+        size = payload.get("size_cm")
+        job = products.submit_url(url, size_cm=size if isinstance(size, list) else None, force=bool(payload.get("force")))
+        return {"job": job["id"]}
+
+    @app.post("/api/products/from-page")
+    def product_from_page(payload: dict = Body(...)):
+        url = _valid_url(payload.get("url", ""))
+        html = payload.get("html") or ""
+        if len(html) < 1000 or len(html) > 30_000_000:
+            raise HTTPException(400, "Sayfa içeriği eksik")
+        job = products.submit_page(url, html)
+        return {"job": job["id"], "app": "/?product_job=" + job["id"]}
+
+    @app.get("/api/products")
+    def product_list():
+        return {"products": products.list()}
+
+    @app.get("/api/products/jobs/{jid}")
+    def product_job(jid: str):
+        st = products.status(jid)
+        if st is None:
+            raise HTTPException(404, "Unknown job")
+        return st
+
+    @app.get("/api/products/providers")
+    def product_providers():
+        from .product.generators import status
+
+        return status() | {"keys": {k: bool(os.environ.get(k)) for k in KEY_NAMES}}
+
+    @app.post("/api/products/providers")
+    def product_keys(payload: dict = Body(...)):
+        from .product.generators import status
+
+        save_keys(DATA, {k: v for k, v in payload.items() if k in KEY_NAMES and isinstance(v, str)})
+        return status() | {"keys": {k: bool(os.environ.get(k)) for k in KEY_NAMES}}
+
+    @app.patch("/api/products/{pid}")
+    def product_patch(pid: str, payload: dict = Body(...)):
+        try:
+            prod = products.get(pid)
+            if prod is None:
+                raise KeyError(pid)
+            if "size_cm" in payload:
+                prod = products.resize(pid, [float(v) for v in payload["size_cm"]])
+            if payload.get("name"):
+                prod = products.rename(pid, str(payload["name"]))
+            return prod
+        except KeyError:
+            raise HTTPException(404, "Unknown product") from None
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post("/api/products/{pid}/regenerate")
+    def product_regenerate(pid: str):
+        try:
+            return {"job": products.regenerate(pid)["id"]}
+        except KeyError:
+            raise HTTPException(404, "Unknown product") from None
+
+    @app.delete("/api/products/{pid}")
+    def product_delete(pid: str):
+        try:
+            ok = products.delete(pid)
+        except ValueError:
+            ok = False
+        if not ok:
+            raise HTTPException(404, "Unknown product")
+        return {"ok": True}
+
     class RoomFiles(StaticFiles):
         """Room files change in place (rebuild, added photos, upgrades): the browser must revalidate
         (cheap 304 via ETag) instead of guessing a cache lifetime and showing an old 3D room."""
@@ -390,6 +496,7 @@ def create_app():
             return resp
 
     app.mount("/photorooms", RoomFiles(directory=ROOMS), name="photorooms")
+    app.mount("/userproducts", RoomFiles(directory=PRODUCTS), name="userproducts")
     if WEB_DIST.exists():
         app.mount("/", RoomFiles(directory=WEB_DIST, html=True), name="web")  # index.html revalidated after a rebuild
     else:

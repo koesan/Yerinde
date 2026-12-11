@@ -1,11 +1,11 @@
 // Live AR product page (model-viewer: WebXR on Android Chrome, Scene Viewer fallback, Quick Look on iOS).
 import "@google/model-viewer/dist/model-viewer.min.js";
-import { type Product, loadCatalog } from "../app/data";
+import { type Product, loadCatalog, loadServerProducts } from "../app/data";
 
 const $ = (id: string) => document.getElementById(id)!;
 
 (async () => {
-  const catalog: Product[] = await loadCatalog();
+  const catalog: Product[] = [...(await loadCatalog()), ...(await loadServerProducts())];
   const id = new URLSearchParams(location.search).get("p") ?? catalog[0]?.id;
   const p = catalog.find((c) => c.id === id) ?? catalog[0];
   if (!p) {

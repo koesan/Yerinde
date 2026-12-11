@@ -8,7 +8,7 @@ export default defineConfig({
   server: {
     host: true,
     port: 5173,
-    proxy: { "/api": API, "/photorooms": API },
+    proxy: { "/api": API, "/photorooms": API, "/userproducts": API },
   },
   // Spark loads its WASM/worker files itself; don't let Vite pre-bundle it
   optimizeDeps: { exclude: ["@sparkjsdev/spark"] },

@@ -43,3 +43,6 @@ data/photorooms/.rebuild-*
 
 # local test rooms built from public datasets (large, not ours to redistribute)
 data/photorooms/test-*/
+
+# Runtime data (rooms, products, browser profile, API keys)
+data/

@@ -3,191 +3,346 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>Oda3D — Odanda Dene</title>
+    <meta name="theme-color" content="#ffffff" />
+    <title>Oda3D — Mobilyayı almadan önce odanda gör</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111'/%3E%3Cpath d='M9 14 16 8l7 6v9H9Z' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linejoin='round'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/src/app/app.css" />
   </head>
   <body>
     <div id="app">
-      <aside id="panel">
-        <header class="brand">
-          <h1>Oda<span>3D</span></h1>
-          <p>Ürünleri kendi odanda dene</p>
-        </header>
+      <!-- ============================================================ top bar -->
+      <header class="topbar">
+        <a class="logo" href="/" aria-label="Oda3D ana sayfa">
+          <span class="logo-mark"><i data-icon="home"></i></span>
+          <span class="logo-text">Oda<b>3D</b></span>
+        </a>
 
-        <section>
-          <h2>Oda</h2>
-          <select id="room-select"><option value="">— oda seç —</option></select>
-          <div class="row">
-            <button id="new-room" class="accent">＋ Yeni oda</button>
-            <label class="btn">Zip aç<input id="zip-input" type="file" accept=".zip" hidden /></label>
-            <button id="delete-room" class="danger" title="Seçili odayı sil" hidden>🗑 Sil</button>
-          </div>
-          <p id="server-note" class="hint" hidden></p>
-        </section>
-
-        <section id="sec-view" class="needs-room">
-          <h2>Görünüm</h2>
-          <div class="seg" id="view-seg">
-            <button data-view="photo" class="on">Fotoğraf</button>
-            <button data-view="depth" title="D">Derinlik</button>
-            <button data-view="blend">Karışık</button>
-          </div>
-          <div class="row">
-            <button id="before-after" title="H">👁 Önce / Sonra</button>
-          </div>
-          <details class="light">
-            <summary>Işık ve gölge</summary>
-            <label>Ürün parlaklığı <input id="l-exp" type="range" min="0.5" max="1.8" step="0.05" value="1" /></label>
-            <label>Gölge koyuluğu <input id="l-shadow" type="range" min="0" max="0.8" step="0.05" value="0.4" /></label>
-            <label>Işık yönü <input id="l-az" type="range" min="0" max="360" step="5" value="35" /></label>
-            <label>Işık yüksekliği <input id="l-el" type="range" min="25" max="88" step="1" value="62" /></label>
-            <button id="l-reset" class="wide">Varsayılan ışık</button>
-          </details>
-        </section>
-
-        <section id="sec-products" class="needs-room">
-          <h2>Ürünler</h2>
-          <div id="cats" class="chips"></div>
-          <div id="catalog" class="catalog"></div>
-          <label class="btn wide">Kendi 3D modelini ekle (.glb)<input id="glb-input" type="file" accept=".glb,.gltf" hidden /></label>
-        </section>
-
-        <section id="sec-selected" hidden>
-          <h2>Seçili ürün</h2>
-          <div id="sel-name" class="sel-name"></div>
-          <label class="slider">Döndür <input id="sel-rot" type="range" min="-180" max="180" step="1" value="0" /><output id="sel-rot-out">0°</output></label>
-          <label id="sel-scale-row" class="slider" hidden>Ölçek <input id="sel-scale" type="range" min="0.25" max="2.5" step="0.05" value="1" /><output id="sel-scale-out">1.00×</output></label>
-          <div class="row">
-            <button id="rot-left" title="Q">⟲ 15°</button>
-            <button id="rot-right" title="E">⟳ 15°</button>
-          </div>
-          <div class="row">
-            <button id="up" title="Page Up">▲ 5 cm</button>
-            <button id="down" title="Page Down">▼ 5 cm</button>
-            <button id="drop" class="accent" title="G">⤓ Yüzeye oturt</button>
-          </div>
-          <button id="realistic" class="wide realistic on" title="Gerçekçi yerleşim: ürün duvarlara, dolaplara, eşyalara ve diğer ürünlere giremez">🧱 Gerçekçi yerleşim: <b>Açık</b></button>
-          <div id="fit-warn" class="fit-warn" hidden></div>
-          <div class="row">
-            <button id="to-wall" title="B">⇥ Duvara yasla</button>
-            <button id="dup">Kopyala</button>
-            <button id="del" class="danger" title="Delete">Kaldır</button>
-          </div>
-          <a id="sel-ar" class="btn wide" target="_blank">📱 Canlı AR'da gör</a>
-          <p class="hint">Sürükle: taşı · Q/E: döndür · PgUp/PgDn: yükselt/indir · G: altındaki yüzeye oturt · B: duvara yasla</p>
-        </section>
-
-        <section id="sec-tools" class="needs-room">
-          <h2>Araçlar</h2>
-          <div class="row">
-            <button id="undo" title="Ctrl+Z" disabled>↶ Geri al</button>
-            <button id="redo" title="Ctrl+Y" disabled>↷ Yinele</button>
-          </div>
-          <label class="check"><input type="checkbox" id="t-walls" checked /> <span><b>Gerçekçi yerleşim (duvar modu)</b> — ürünler duvarlara, dolaplara, eşyalara ve birbirine giremez</span></label>
-          <label class="check"><input type="checkbox" id="t-clear" checked /> <span>Seçili ürünün çevresindeki boşlukları göster</span></label>
-          <div class="row">
-            <button id="measure">📏 Ölç</button>
-            <button id="snapshot" class="accent">📸 Ekran Görüntüsü Al</button>
-          </div>
-          <div id="measure-box" class="measure" hidden>
-            <div id="measure-out">Fotoğrafta iki noktaya dokun.</div>
-            <label>Gerçek uzunluk (cm) <input id="real-cm" type="number" min="1" step="0.5" placeholder="ör. 90" /></label>
-            <div class="row">
-              <button id="calibrate" class="accent">Ölçeği düzelt</button>
-              <button id="calib-reset">Sıfırla</button>
-            </div>
-          </div>
-          <button id="clear-layout" class="wide">Odadaki ürünleri temizle</button>
-        </section>
-
-        <section id="sec-info" class="needs-room">
-          <h2>Oda bilgisi</h2>
-          <dl id="info"></dl>
-          <ul id="warnings" class="warnings"></ul>
-          <button id="add-photos" class="wide" title="Kör noktaları doldurmak için bu odaya fotoğraf ekle">📷 Bu odaya fotoğraf ekle</button>
-        </section>
-      </aside>
-
-      <main id="main">
-        <div id="stage"></div>
-        <div id="busy" class="busy" hidden><i></i></div>
-        <div id="probe" class="probe" hidden></div>
-        <div id="fit-badge" class="fit-badge" hidden></div>
-        <div id="legend" class="legend" hidden><span id="lg-near"></span><i></i><span id="lg-far"></span></div>
-        <div id="empty" class="empty">
-          <div>
-            <h2>Odanı yükle, ürünü yerleştir</h2>
-            <p>Odanın köşelerinden <b>4–8 fotoğraf</b> çek (veya kısa bir video). Birkaç saniyede
-              ürünleri gerçek ölçüleriyle kendi fotoğrafında görürsün.</p>
-            <button id="empty-new" class="accent big">＋ Oda fotoğraflarını yükle</button>
+        <div class="room-switch needs-server">
+          <button id="room-btn" class="room-btn" aria-haspopup="menu" aria-expanded="false">
+            <span id="room-btn-thumb" class="room-btn-thumb"></span>
+            <span class="room-btn-text"><small>Oda</small><b id="room-btn-name">Oda seç</b></span>
+            <i data-icon="down"></i>
+          </button>
+          <div id="room-menu" class="menu room-menu" role="menu" hidden>
+            <div id="room-list" class="room-list"></div>
+            <div class="menu-sep"></div>
+            <button id="new-room" class="menu-item strong"><i data-icon="plus"></i> Yeni oda oluştur</button>
+            <label class="menu-item"><i data-icon="folder"></i> Zip dosyasından aç<input id="zip-input" type="file" accept=".zip" hidden /></label>
           </div>
         </div>
-        <nav id="photobar" class="photobar needs-room">
-          <button id="prev" aria-label="Önceki">‹</button>
-          <div id="thumbs" class="thumbs"></div>
-          <button id="next" aria-label="Sonraki">›</button>
-          <button id="mode3d" class="mode" title="3D genel bakış">3D</button>
-          <button id="plan" class="mode" title="Üstten plan" hidden>Plan</button>
-          <button id="aifill" class="mode wide-mode" title="Fotoğraflarda görünmeyen zemin, duvar ve eşya yüzlerini fotoğraflara göre tamamla (tahmini yerler ölçüme katılmaz)" hidden>🪄 AI tamamla</button>
-          <button id="markers" class="mode wide-mode" title="Fotoğrafların çekildiği noktaları göster/gizle (topa tıklayınca o fotoğrafa geçer)" hidden>📷 Noktalar</button>
-          <div id="look3d" class="seg look3d" hidden>
-            <button data-look="texture" class="on" title="Fotoğraflardan çıkarılan gerçek doku">Doku</button>
-            <button data-look="coverage" title="Hiçbir fotoğrafın görmediği yerler turuncu, tek fotoğrafın gördüğü yerler sarı">Kör noktalar</button>
-            <button data-look="splat" title="Gaussian splat (GPU ile üretilir)" hidden>Splat</button>
+
+        <div class="top-tools needs-room">
+          <button id="undo" class="icon-btn" title="Geri al (Ctrl+Z)" aria-label="Geri al" disabled><i data-icon="undo"></i></button>
+          <button id="redo" class="icon-btn" title="Yinele (Ctrl+Y)" aria-label="Yinele" disabled><i data-icon="redo"></i></button>
+          <span class="divider"></span>
+          <div class="seg view-switch" id="mode-seg">
+            <button data-mode="photo" class="on" title="Odanın fotoğrafında yerleştir"><i data-icon="image"></i><span>Fotoğraf</span></button>
+            <button data-mode="3d" title="Odayı 3D gez"><i data-icon="cube"></i><span>3D</span></button>
           </div>
-          <button id="blind-add" class="mode wide-mode accent" title="Turuncu/mor yerlere bakan fotoğrafları çek ve ekle: oda bu fotoğraflarla yeniden işlenir, kör noktalar gerçek fotoğrafla dolar" hidden>📷 Kör noktalara fotoğraf ekle</button>
-        </nav>
-      </main>
+          <span class="divider"></span>
+          <button id="before-after" class="icon-btn" title="Önce / Sonra (H)" aria-label="Önce / sonra"><i data-icon="eye"></i></button>
+          <button id="measure" class="icon-btn" title="Ölç" aria-label="Ölç"><i data-icon="ruler"></i></button>
+          <button id="light-btn" class="icon-btn" title="Işık ve gölge" aria-label="Işık ve gölge"><i data-icon="sun"></i></button>
+        </div>
+
+        <div class="top-right">
+          <button id="snapshot" class="btn primary needs-room"><i data-icon="download"></i><span>Görüntüyü kaydet</span></button>
+          <button id="settings-btn" class="icon-btn" title="Ayarlar ve oda bilgisi" aria-label="Ayarlar"><i data-icon="settings"></i></button>
+          <button id="shop-toggle" class="icon-btn mobile-only" aria-label="Ürünler"><i data-icon="bag"></i></button>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <!-- ============================================================ stage -->
+        <main id="main">
+          <div id="stage"></div>
+          <div id="busy" class="busy" hidden><i></i></div>
+          <div id="probe" class="probe" hidden></div>
+          <div id="fit-badge" class="fit-badge" hidden></div>
+          <div id="legend" class="legend" hidden><span id="lg-near"></span><i></i><span id="lg-far"></span></div>
+
+          <!-- 3D view options (top left, 3D only) -->
+          <div id="view3d-tools" class="float-tools" hidden>
+            <button id="plan" class="chip-btn" title="Üstten plan görünümü"><i data-icon="map"></i> Plan</button>
+            <button id="markers" class="chip-btn" title="Fotoğrafların çekildiği noktalar (tıklayınca o fotoğrafa geçer)"><i data-icon="pin"></i> Çekim noktaları</button>
+            <button id="aifill" class="chip-btn" title="Fotoğraflarda görünmeyen yüzeyleri tamamla" hidden><i data-icon="sparkles"></i> AI tamamla</button>
+            <div id="look3d" class="seg small">
+              <button data-look="texture" class="on" title="Fotoğraflardan çıkarılan gerçek doku">Doku</button>
+              <button data-look="coverage" title="Hiçbir fotoğrafın görmediği yerler turuncu">Kör noktalar</button>
+              <button data-look="splat" title="Gaussian splat" hidden>Splat</button>
+            </div>
+            <button id="blind-add" class="chip-btn accent" hidden><i data-icon="camera"></i> Kör noktalara fotoğraf ekle</button>
+          </div>
+
+          <!-- photo-view options (top left, photo only) -->
+          <div id="photo-tools" class="float-tools needs-room">
+            <div class="seg small" id="view-seg">
+              <button data-view="photo" class="on">Fotoğraf</button>
+              <button data-view="depth" title="Derinlik haritası (D)">Derinlik</button>
+              <button data-view="blend">Karışık</button>
+            </div>
+          </div>
+
+          <!-- light popover -->
+          <div id="light-pop" class="popover light-pop" hidden>
+            <div class="pop-head"><b>Işık ve gölge</b><button id="light-close" class="icon-btn sm" aria-label="Kapat"><i data-icon="x"></i></button></div>
+            <p class="muted small">Işık, odanın fotoğrafından otomatik bulunur. İstersen ince ayar yap.</p>
+            <label class="range">Ürün parlaklığı <input id="l-exp" type="range" min="0.5" max="1.8" step="0.05" value="1" /></label>
+            <label class="range">Gölge koyuluğu <input id="l-shadow" type="range" min="0" max="0.8" step="0.05" value="0.4" /></label>
+            <label class="range">Işık yönü <input id="l-az" type="range" min="0" max="360" step="5" value="35" /></label>
+            <label class="range">Işık yüksekliği <input id="l-el" type="range" min="25" max="88" step="1" value="62" /></label>
+            <button id="l-reset" class="btn ghost-btn full"><i data-icon="refresh"></i> Otomatik ışığa dön</button>
+          </div>
+
+          <!-- measure popover -->
+          <div id="measure-box" class="popover measure-pop" hidden>
+            <div class="pop-head"><b>Ölç</b><button id="measure-close" class="icon-btn sm" aria-label="Kapat"><i data-icon="x"></i></button></div>
+            <div id="measure-out" class="measure-out">Fotoğrafta iki noktaya dokun.</div>
+            <details>
+              <summary>Ölçek düzelt</summary>
+              <p class="muted small">Gerçek uzunluğunu bildiğin bir şeyi (ör. kapı genişliği) ölç ve yaz.</p>
+              <div class="inline">
+                <input id="real-cm" type="number" min="1" step="0.5" placeholder="Gerçek uzunluk (cm)" />
+                <button id="calibrate" class="btn primary">Düzelt</button>
+              </div>
+              <button id="calib-reset" class="link-btn">Ölçeği sıfırla</button>
+            </details>
+          </div>
+
+          <!-- selected product toolbar -->
+          <div id="sel-bar" class="sel-bar" hidden>
+            <div class="sel-info">
+              <img id="sel-thumb" class="sel-thumb" alt="" />
+              <div class="sel-text"><b id="sel-name"></b><small id="sel-dims"></small></div>
+            </div>
+            <div class="sel-group rot-group">
+              <button id="rot-left" class="icon-btn" title="15° sola (Q)" aria-label="Sola döndür"><i data-icon="rotl"></i></button>
+              <div class="dial" id="dial" title="Sürükleyerek döndür">
+                <div class="dial-face"><span class="dial-arrow" id="dial-arrow"></span></div>
+                <output id="sel-rot-out">0°</output>
+              </div>
+              <button id="rot-right" class="icon-btn" title="15° sağa (E)" aria-label="Sağa döndür"><i data-icon="rotr"></i></button>
+            </div>
+            <div class="sel-group">
+              <button id="to-wall" class="tool" title="Arkasındaki duvara yasla (B)"><i data-icon="wall"></i><span>Duvara</span></button>
+              <button id="drop" class="tool" title="Altındaki yüzeye oturt (G)"><i data-icon="floor"></i><span>Oturt</span></button>
+              <div class="tool stack" title="Yükselt / indir (PgUp / PgDn)">
+                <button id="up" class="mini" aria-label="5 cm yükselt"><i data-icon="up"></i></button>
+                <button id="down" class="mini" aria-label="5 cm indir"><i data-icon="down"></i></button>
+              </div>
+            </div>
+            <div class="sel-group">
+              <button id="dup" class="tool" title="Kopyala"><i data-icon="copy"></i><span>Kopyala</span></button>
+              <a id="sel-ar" class="tool" target="_blank" title="Telefonda canlı AR"><i data-icon="phone"></i><span>AR</span></a>
+              <button id="sel-detail" class="tool" title="Ürün bilgisi"><i data-icon="info"></i><span>Bilgi</span></button>
+              <button id="del" class="tool danger" title="Odadan kaldır (Delete)"><i data-icon="trash"></i><span>Kaldır</span></button>
+            </div>
+            <div id="sel-scale-row" class="sel-group scale-group" hidden>
+              <label class="range compact">Ölçek <input id="sel-scale" type="range" min="0.25" max="2.5" step="0.05" value="1" /><output id="sel-scale-out">1.00×</output></label>
+            </div>
+            <button id="sel-close" class="icon-btn sm sel-close" title="Seçimi kaldır (Esc)" aria-label="Seçimi kaldır"><i data-icon="x"></i></button>
+          </div>
+          <div id="fit-warn" class="fit-warn" hidden></div>
+
+          <!-- hint for first use -->
+          <div id="coach" class="coach" hidden>
+            <span><b>Taşı:</b> sürükle</span><span><b>Döndür:</b> halkayı çevir</span><span><b>Yerleştir:</b> tıkla</span>
+            <button id="coach-close" class="icon-btn sm" aria-label="Kapat"><i data-icon="x"></i></button>
+          </div>
+
+          <!-- landing / empty state -->
+          <section id="empty" class="landing">
+            <div class="landing-inner">
+              <span class="eyebrow">Sanal deneme odası</span>
+              <h1>Mobilyayı almadan önce<br />kendi odanda gör.</h1>
+              <p class="lead">Odanın birkaç fotoğrafını yükle, beğendiğin ürünü seç ya da mağaza linkini yapıştır.
+                Gerçek ölçüsüyle odana yerleşir: taşı, döndür, karar ver.</p>
+              <div class="landing-cta">
+                <button id="empty-new" class="btn primary lg"><i data-icon="camera"></i> Odamın fotoğraflarını yükle</button>
+                <label class="btn lg outline needs-server-hide">Zip dosyası aç<input id="zip-input2" type="file" accept=".zip" hidden /></label>
+              </div>
+              <ol class="steps">
+                <li><span>1</span><div><b>Odanı çek</b><small>Köşelerden 15–30 fotoğraf ya da kısa bir video</small></div></li>
+                <li><span>2</span><div><b>Ürünü seç</b><small>Katalogdan ya da Trendyol, Hepsiburada, Amazon, IKEA linkiyle</small></div></li>
+                <li><span>3</span><div><b>Yerleştir</b><small>Gerçek ölçü, ışık ve gölgeyle; duvarlara giremez</small></div></li>
+              </ol>
+              <div id="landing-rooms" class="landing-rooms" hidden>
+                <h3>Odaların</h3>
+                <div id="landing-room-list" class="room-cards"></div>
+              </div>
+              <p id="server-note" class="server-note" hidden></p>
+            </div>
+          </section>
+
+          <button id="fab-shop" class="fab mobile-only needs-room"><i data-icon="plus"></i> Ürün ekle</button>
+
+          <!-- photo strip -->
+          <nav id="photobar" class="photobar needs-room">
+            <button id="prev" class="icon-btn sm" aria-label="Önceki fotoğraf"><i data-icon="left"></i></button>
+            <div id="thumbs" class="thumbs"></div>
+            <button id="next" class="icon-btn sm" aria-label="Sonraki fotoğraf"><i data-icon="right"></i></button>
+          </nav>
+        </main>
+
+        <!-- ============================================================ shop panel -->
+        <aside id="shop" class="shop">
+          <div class="shop-tabs">
+            <button class="tab on" data-tab="catalog">Ürünler</button>
+            <button class="tab" data-tab="inroom">Odadakiler <span id="inroom-count" class="count">0</span></button>
+          </div>
+
+          <div id="tab-catalog" class="tab-body">
+            <form id="link-form" class="link-box">
+              <label for="link-url" class="link-label"><i data-icon="link"></i> Mağaza linkinden ekle</label>
+              <div class="link-row">
+                <input id="link-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Ürün linkini yapıştır" />
+                <button id="link-go" type="submit" class="btn primary">Getir</button>
+              </div>
+              <div class="shops"><span>Trendyol</span><span>Hepsiburada</span><span>Amazon</span><span>IKEA</span><span>ve diğerleri</span></div>
+            </form>
+            <div id="link-jobs" class="link-jobs"></div>
+
+            <div class="catalog-head">
+              <div class="search"><i data-icon="search"></i><input id="search" type="search" placeholder="Ürün ara" autocomplete="off" /></div>
+              <div id="cats" class="chips"></div>
+            </div>
+            <div id="catalog" class="grid"></div>
+            <label class="upload-own"><i data-icon="upload"></i> Kendi 3D modelini yükle <small>.glb</small><input id="glb-input" type="file" accept=".glb,.gltf" hidden /></label>
+          </div>
+
+          <div id="tab-inroom" class="tab-body" hidden>
+            <div id="inroom-list" class="inroom-list"></div>
+            <div id="inroom-empty" class="inroom-empty">
+              <i data-icon="bag"></i>
+              <p>Odana henüz ürün eklemedin.</p>
+              <button class="btn outline" data-tab-go="catalog">Ürünlere göz at</button>
+            </div>
+            <div id="inroom-total" class="inroom-total" hidden>
+              <span>Toplam</span><b id="inroom-sum"></b>
+            </div>
+            <button id="clear-layout" class="link-btn danger-text" hidden>Odadaki tüm ürünleri kaldır</button>
+          </div>
+        </aside>
+      </div>
     </div>
 
-    <dialog id="upload-dlg">
+    <!-- ============================================================ product detail -->
+    <dialog id="product-dlg" class="sheet">
+      <div id="product-body"></div>
+    </dialog>
+
+    <!-- ============================================================ settings drawer -->
+    <dialog id="settings-dlg" class="drawer">
+      <div class="drawer-head"><h2>Ayarlar</h2><button id="settings-close" class="icon-btn" aria-label="Kapat"><i data-icon="x"></i></button></div>
+      <div class="drawer-body">
+        <section class="needs-room">
+          <h3>Yerleşim</h3>
+          <label class="switch"><input type="checkbox" id="t-walls" checked /><span class="track"></span>
+            <span><b>Gerçekçi yerleşim</b><small>Ürünler duvarlara, eşyalara ve birbirine giremez</small></span></label>
+          <label class="switch"><input type="checkbox" id="t-clear" /><span class="track"></span>
+            <span><b>Boşlukları göster</b><small>Seçili ürünün çevresindeki mesafeler</small></span></label>
+        </section>
+        <section class="needs-room">
+          <h3>Bu oda</h3>
+          <dl id="info" class="info"></dl>
+          <ul id="warnings" class="warnings"></ul>
+          <div class="btn-col">
+            <button id="add-photos" class="btn outline"><i data-icon="camera"></i> Odaya fotoğraf ekle</button>
+            <button id="delete-room" class="btn outline danger-text"><i data-icon="trash"></i> Odayı sil</button>
+          </div>
+        </section>
+        <section>
+          <h3>3D model servisleri</h3>
+          <p class="muted small">Linkten eklenen ürünlerin 3D modeli sırasıyla şunlarla hazırlanır: satıcının kendi modeli →
+            ücretli API (anahtar varsa) → Colab → ücretsiz Hugging Face → bu bilgisayarın ekran kartı.</p>
+          <div id="prov-status" class="prov-status"></div>
+          <form id="prov-form" class="prov-form">
+            <label>Hugging Face token <small>Ücretsiz hesap, daha fazla günlük kota</small>
+              <input id="key-HF_TOKEN" type="password" autocomplete="off" placeholder="hf_…" /></label>
+            <label>Colab bağlantısı <small>notebooks/oda3d_product_colab.ipynb linki</small>
+              <input id="key-ODA3D_COLAB_URL" type="text" autocomplete="off" placeholder="https://xxxx.gradio.live" /></label>
+            <details>
+              <summary>Ücretli API anahtarları</summary>
+              <label>Tripo <input id="key-TRIPO_API_KEY" type="password" autocomplete="off" placeholder="tsk_…" /></label>
+              <label>Meshy <input id="key-MESHY_API_KEY" type="password" autocomplete="off" placeholder="msy_…" /></label>
+              <label>fal.ai <input id="key-FAL_KEY" type="password" autocomplete="off" placeholder="…" /></label>
+            </details>
+            <button id="prov-save" type="submit" class="btn primary">Kaydet</button>
+          </form>
+        </section>
+        <section>
+          <h3>Yer imi: «Oda3D'ye ekle»</h3>
+          <p class="muted small">Bir mağaza otomatik okumaya izin vermezse bu düğmeyi yer imleri çubuğuna sürükle;
+            ürün sayfasındayken tıkla.</p>
+          <a id="bookmarklet" class="btn outline bookmarklet" href="#"><i data-icon="plus"></i> Oda3D'ye ekle</a>
+        </section>
+        <section>
+          <h3>Kısayollar</h3>
+          <ul class="keys">
+            <li><kbd>Q</kbd><kbd>E</kbd> 15° döndür</li>
+            <li><kbd>Shift</kbd> + halka: 15° adımlarla</li>
+            <li><kbd>B</kbd> duvara yasla · <kbd>G</kbd> yüzeye oturt</li>
+            <li><kbd>PgUp</kbd><kbd>PgDn</kbd> yükselt / indir</li>
+            <li><kbd>Ctrl</kbd>+<kbd>Z</kbd> geri al · <kbd>Del</kbd> kaldır</li>
+            <li><kbd>←</kbd><kbd>→</kbd> fotoğraflar · <kbd>H</kbd> önce/sonra</li>
+            <li>3D'de <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> gez</li>
+          </ul>
+        </section>
+      </div>
+    </dialog>
+
+    <!-- ============================================================ new room -->
+    <dialog id="upload-dlg" class="modal">
       <form method="dialog" id="upload-form">
-        <h2 id="upload-title">Yeni oda</h2>
-        <p id="upload-add-note" class="hint" hidden>Seçtiğin fotoğraflar odanın mevcut fotoğraflarıyla birlikte yeniden işlenir:
-          kör noktalar dolar, doku ve ölçüler iyileşir. Eski sürüm çöp klasörüne taşınır.</p>
-        <label id="room-name-row">Oda adı <input id="room-name" required maxlength="60" value="Salon" /></label>
-        <label id="room-quality-row">Kalite
-          <select id="room-quality">
-            <option value="auto">Otomatik (önerilen)</option>
-            <option value="fast">Hızlı — DA3-BASE</option>
-            <option value="balanced">Dengeli — DA3-LARGE</option>
-            <option value="best">En iyi — DA3-GIANT (GPU önerilir)</option>
-          </select>
-        </label>
-        <label id="room-build-3d-row" class="check"><input id="room-build-3d" type="checkbox" checked />
-          <span><b>3D oda oluştur</b> (kapalıysa sadece Fotoğraf Modu — çok daha hızlı)</span></label>
-        <label id="room-difix-row" class="check" hidden><input id="room-difix" type="checkbox" />
-          <span>Difix3D+ ile AI dolgusunu iyileştir (deneysel, daha yavaş)</span></label>
+        <div class="modal-head">
+          <h2 id="upload-title">Yeni oda</h2>
+          <button type="button" id="upload-x" class="icon-btn" aria-label="Kapat"><i data-icon="x"></i></button>
+        </div>
+        <p id="upload-add-note" class="muted small" hidden>Seçtiğin fotoğraflar odanın mevcut fotoğraflarıyla birlikte yeniden işlenir:
+          kör noktalar dolar, doku ve ölçüler iyileşir.</p>
         <label class="drop-zone" id="drop-zone">
-          <input id="room-files" type="file" multiple accept="image/*,video/*" />
-          <span id="drop-text">Fotoğrafları / videoyu seç veya buraya sürükle</span>
+          <input id="room-files" type="file" multiple accept="image/*,video/*" hidden />
+          <i data-icon="upload"></i>
+          <b id="drop-text">Fotoğrafları veya videoyu seç</b>
+          <small>ya da buraya sürükle · 15–30 fotoğraf önerilir</small>
         </label>
-        <details open>
-          <summary>Kaliteli 3D için çekim rehberi</summary>
+        <div class="form-grid">
+          <label id="room-name-row">Oda adı <input id="room-name" required maxlength="60" value="Salon" /></label>
+          <label id="room-quality-row">Kalite
+            <select id="room-quality">
+              <option value="auto">Otomatik (önerilen)</option>
+              <option value="fast">Hızlı</option>
+              <option value="balanced">Dengeli</option>
+              <option value="best">En iyi (ekran kartı önerilir)</option>
+            </select>
+          </label>
+        </div>
+        <label id="room-build-3d-row" class="switch"><input id="room-build-3d" type="checkbox" checked /><span class="track"></span>
+          <span><b>3D oda oluştur</b><small>Kapalıysa yalnızca fotoğraf modu (çok daha hızlı)</small></span></label>
+        <label id="room-difix-row" class="switch" hidden><input id="room-difix" type="checkbox" /><span class="track"></span>
+          <span><b>Difix3D+ ile iyileştir</b><small>Deneysel, daha yavaş</small></span></label>
+        <details class="tips-box">
+          <summary>İyi sonuç için çekim ipuçları</summary>
           <ul class="tips">
-            <li><b>15–30 fotoğraf</b> çek; her fotoğraf bir öncekiyle <b>%60–70 örtüşsün</b> (yavaşça dönerek çek).</li>
-            <li>Odanın <b>her köşesinden</b> karşı tarafa doğru çek; köşeleri önce düz, sonra 45° açıyla.</li>
-            <li><b>İki yükseklikten</b> çek: göğüs hizası ve diz hizası (masa altı, dolap önleri görünsün).</li>
-            <li>Telefonu birkaç kare için <b>yukarı/aşağı eğ</b>: tavan ve zemin kenarları da girsin.</li>
-            <li>Telefonu <b>yatay</b> tut, mümkünse 0.5× geniş açı; zoom yapma.</li>
-            <li>Işıkları aç, <b>pozlamayı sabit tut</b> (ekrana basılı tutup kilitle); bulanık kare kullanma.</li>
-            <li>Çekim sırasında odada <b>hareket eden kimse olmasın</b>; ayna/cam yansımalarına dikkat.</li>
-            <li>Video da olur: odayı yavaşça, iki yükseklikte dolaş; en net kareler seçilir.</li>
-            <li>Sonra 3D → <b>Kör noktalar</b>'a bak: turuncu yerlere bakan fotoğrafları <b>📷 Fotoğraf ekle</b> ile ekle.</li>
+            <li><b>15–30 fotoğraf</b> çek, her biri öncekiyle büyük ölçüde örtüşsün (yavaşça dönerek).</li>
+            <li>Odanın <b>her köşesinden</b> karşıya doğru çek; göğüs ve diz hizasından.</li>
+            <li>Telefonu <b>yatay</b> tut, zoom yapma; ışıkları aç, bulanık kare kullanma.</li>
+            <li>Çekimde odada hareket eden kimse olmasın. Video da olur: yavaşça dolaş.</li>
           </ul>
         </details>
         <div id="upload-progress" class="upload-progress" hidden>
           <div class="bar"><i></i></div>
-          <pre id="upload-log"></pre>
+          <div id="upload-head" class="upload-head"></div>
+          <details><summary>Ayrıntılar</summary><pre id="upload-log"></pre></details>
         </div>
-        <div class="row end">
-          <button type="button" id="upload-cancel">Kapat</button>
-          <button type="submit" id="upload-go" class="accent">Odayı oluştur</button>
+        <div class="modal-foot">
+          <button type="button" id="upload-cancel" class="btn ghost-btn">Vazgeç</button>
+          <button type="submit" id="upload-go" class="btn primary">Odayı oluştur</button>
         </div>
       </form>
     </dialog>
 
-    <div id="toast" class="toast" hidden></div>
+    <div id="toast" class="toast" role="status" hidden></div>
     <script type="module" src="/src/app/main.ts"></script>
   </body>
 </html>

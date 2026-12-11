@@ -81,6 +81,10 @@ export class Stage extends EventTarget {
   private ready = new Map<number, PhotoCache>();
   private raycaster = new THREE.Raycaster();
   private selBox: THREE.LineSegments;
+  // 360° turn gizmo: a ring on the floor around the selected product, its knob marks the front (+Z)
+  private rotRing = new THREE.Group();
+  private rotKnob: THREE.Group;
+  private ringR = 0;
   private label: HTMLDivElement;
   private measureLine: THREE.Line;
   private measureLabel: HTMLDivElement;
@@ -110,7 +114,7 @@ export class Stage extends EventTarget {
   measuring = false;
   measurePts: THREE.Vector3[] = [];
   collisions = true;             // "wall mode": products can't go through walls/objects/each other
-  showClearance = true;
+  showClearance = false;          // distances around the selected product (Settings)
   productsVisible = true;
   light = { exposure: 1, shadow: 0.4, azimuth: 35, elevation: 62 };
 
@@ -124,6 +128,7 @@ export class Stage extends EventTarget {
     this.renderer.shadowMap.type = THREE.PCFShadowMap;  // soft via shadow.radius
     this.renderer.localClippingEnabled = true;
     this.renderer.autoClear = false;
+    this.renderer.setClearColor(0xe7e6e2);  // the 3D view sits on the page's warm grey
     host.appendChild(this.renderer.domElement);
 
     this.pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -164,6 +169,28 @@ export class Stage extends EventTarget {
     this.selBox.renderOrder = 10;
     this.selBox.visible = false;
     this.overlayScene.add(this.selBox);
+
+    const ringMat = (color: number, opacity: number) =>
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthTest: false, depthWrite: false, side: THREE.DoubleSide });
+    const track = new THREE.Mesh(new THREE.RingGeometry(0.985, 1.015, 128).rotateX(-Math.PI / 2), ringMat(0xffffff, 0.85));
+    const shade = new THREE.Mesh(new THREE.RingGeometry(0.96, 1.04, 128).rotateX(-Math.PI / 2), ringMat(0x000000, 0.18));
+    const ticks: THREE.Mesh[] = [];
+    for (let k = 0; k < 4; k++) {  // marks every 90°
+      const t = new THREE.Mesh(new THREE.PlaneGeometry(0.012, 0.07).rotateX(-Math.PI / 2), ringMat(0xffffff, 0.9));
+      const a = (k * Math.PI) / 2;
+      t.position.set(Math.sin(a), 0, Math.cos(a));
+      t.rotation.y = a;
+      ticks.push(t);
+    }
+    this.rotKnob = new THREE.Group();
+    const knobOuter = new THREE.Mesh(new THREE.CircleGeometry(1, 40).rotateX(-Math.PI / 2), ringMat(0xffffff, 1));
+    const knobInner = new THREE.Mesh(new THREE.CircleGeometry(0.62, 40).rotateX(-Math.PI / 2), ringMat(0x2f6bff, 1));
+    knobInner.position.y = 0.001;
+    this.rotKnob.add(knobOuter, knobInner);
+    this.rotRing.add(shade, track, ...ticks, this.rotKnob);
+    this.rotRing.traverse((o) => (o.renderOrder = 9));
+    this.rotRing.visible = false;
+    this.overlayScene.add(this.rotRing);
 
     this.measureLine = new THREE.Line(
       new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
@@ -635,6 +662,10 @@ export class Stage extends EventTarget {
       if (m.isMesh) {
         m.castShadow = true;
         m.receiveShadow = true;
+        const aniso = this.renderer.capabilities.getMaxAnisotropy();
+        for (const mat of ([] as THREE.Material[]).concat(m.material)) {
+          for (const v of Object.values(mat)) if (v instanceof THREE.Texture) v.anisotropy = aniso;
+        }
       }
     });
     // Auto-normalize obviously out-of-scale custom GLBs (mm -> m or cm -> m)
@@ -679,6 +710,40 @@ export class Stage extends EventTarget {
     if (opts.save !== false) this.saveLayout();
     this.refreshFit();
     return placed;
+  }
+
+  /** A product got a new model or size (link products: stand-in -> 3D model, corrected dimensions).
+   * Every placed copy is swapped in place (same spot, rotation, selection). A copy that is being carried
+   * is left alone; returns how many were skipped (call again after the carry ends). */
+  async replaceProduct(product: Product): Promise<number> {
+    let skipped = 0;
+    const olds = this.placed.filter((p) => p.product.id === product.id);
+    for (const [uid, prod] of this.products) if (prod.id === product.id) this.products.set(uid, product);
+    for (const p of olds) {
+      if (this.carrying === p) {
+        skipped++;
+        continue;
+      }
+      const pose = { uid: p.uid, id: product.id, x: p.root.position.x, y: p.root.position.y, z: p.root.position.z, ry: p.root.rotation.y };
+      const wasSelected = this.selected === p;
+      const room = this.room;
+      let gltfOk = true;
+      try {
+        await this.loader.loadAsync(product.model);  // fetch first: the old copy stays until the new one exists
+      } catch {
+        gltfOk = false;
+      }
+      if (!gltfOk || this.room !== room || !this.placed.includes(p)) continue;
+      this.remove(p, false);
+      const q = await this.add(product, pose, { save: false, select: false });
+      if (q && wasSelected) this.select(q);
+    }
+    if (olds.length) this.saveLayout();
+    return skipped;
+  }
+
+  get carryingProduct(): Product | null {
+    return this.carrying?.product ?? null;
   }
 
   /** Resize a placed product (primarily for custom uploaded .glb models). */
@@ -965,6 +1030,16 @@ export class Stage extends EventTarget {
       (this.selBox.material as THREE.LineBasicMaterial).color.set(this.blocked(p, {}) ? 0xff5d5d : 0x4f8cff);
     }
     this.label.hidden = !p;
+    this.rotRing.visible = !!p && !this.carrying;
+    if (p) {
+      this.ringR = Math.hypot(p.size.x, p.size.z) / 2 + 0.14;
+      this.rotRing.scale.setScalar(this.ringR);
+      this.rotRing.position.set(p.root.position.x, p.root.position.y + 0.012, p.root.position.z);
+      this.rotRing.rotation.y = p.root.rotation.y;
+      const kr = THREE.MathUtils.clamp(this.ringR * 0.07, 0.045, 0.1) / this.ringR;
+      this.rotKnob.scale.setScalar(kr);
+      this.rotKnob.position.set(0, 0.002, 1);
+    }
     this.clearLines.visible = false;
     this.clearPts = [];
     if (p) {
@@ -1286,6 +1361,24 @@ export class Stage extends EventTarget {
   private bindPointer() {
     const el = this.renderer.domElement;
     let drag: { p: Placed; offset: THREE.Vector3; id: number; moved: boolean } | null = null;
+    let turn: { p: Placed; a0: number; ry0: number; id: number; moved: boolean } | null = null;
+    // angle of the pointer around the selected product on its floor plane, if it is on the turn ring
+    const ringAngle = (e: PointerEvent | MouseEvent, strict: boolean): number | null => {
+      const p = this.selected;
+      if (!p || !this.rotRing.visible) return null;
+      this.raycaster.setFromCamera(this.ndc(e), this.activeCam());
+      const h = this.floorHit(this.raycaster.ray, p.root.position.y);
+      if (!h) return null;
+      const dx = h.x - p.root.position.x, dz = h.z - p.root.position.z;
+      const d = Math.hypot(dx, dz);
+      if (strict) {
+        const band = Math.max(0.07, this.ringR * 0.12);
+        const knob = new THREE.Vector3(0, 0, this.ringR).applyAxisAngle(new THREE.Vector3(0, 1, 0), p.root.rotation.y);
+        const nearKnob = Math.hypot(dx - knob.x, dz - knob.z) < Math.max(0.12, this.ringR * 0.14);
+        if (Math.abs(d - this.ringR) > band && !nearKnob) return null;
+      }
+      return Math.atan2(dx, dz);
+    };
     let down: { x: number; y: number } | null = null;
 
     el.addEventListener("pointerdown", (e) => {
@@ -1304,6 +1397,16 @@ export class Stage extends EventTarget {
         return;
       }
       if (this.measuring || !this.productsVisible) return;
+      const a = ringAngle(e, true);
+      if (a !== null && this.selected) {
+        turn = { p: this.selected, a0: a, ry0: this.selected.root.rotation.y, id: e.pointerId, moved: false };
+        this.clickStart.free = false;
+        this.controls.enabled = false;
+        el.setPointerCapture(e.pointerId);
+        el.style.cursor = "grabbing";
+        e.preventDefault();
+        return;
+      }
       this.raycaster.setFromCamera(this.ndc(e), this.activeCam());
       const roots = this.placed.map((p) => p.root);
       const hit = this.raycaster.intersectObjects(roots, true).find((h) => !isContact(h.object));
@@ -1323,21 +1426,17 @@ export class Stage extends EventTarget {
       }
     });
 
-    el.addEventListener("pointermove", (e) => {
-      if (this.carrying && !drag) {
-        // carried product follows the mouse freely; wall mode is checked when it is put down
-        this.raycaster.setFromCamera(this.ndc(e), this.activeCam());
-        this.moveWithRay(this.carrying, this.raycaster.ray.clone(), new THREE.Vector3(), false);
-        return;
-      }
-      if (!drag || e.pointerId !== drag.id) return;
-      this.raycaster.setFromCamera(this.ndc(e), this.activeCam());
-      const carryDrag = drag.p === this.carrying;
-      if (this.moveWithRay(drag.p, this.raycaster.ray.clone(), drag.offset, !carryDrag)) drag.moved = true;
-    });
-
     const up = (e: PointerEvent) => {
       const moved = down ? Math.hypot(e.clientX - down.x, e.clientY - down.y) : 99;
+      if (turn) {
+        el.releasePointerCapture(turn.id);
+        if (turn.moved) this.saveLayout();
+        turn = null;
+        el.style.cursor = "";
+        this.controls.enabled = this.mode === "3d";
+        down = null;
+        return;
+      }
       if (drag) {
         el.releasePointerCapture(drag.id);
         const wasCarry = drag.p === this.carrying, changed = drag.moved;
@@ -1353,6 +1452,32 @@ export class Stage extends EventTarget {
       }
       down = null;
     };
+    el.addEventListener("pointermove", (e) => {
+      if (this.carrying && !drag) {
+        // carried product follows the mouse freely; wall mode is checked when it is put down
+        this.raycaster.setFromCamera(this.ndc(e), this.activeCam());
+        this.moveWithRay(this.carrying, this.raycaster.ray.clone(), new THREE.Vector3(), false);
+        return;
+      }
+      // a release that never arrived (e.g. outside the window): end the gesture instead of moving on hover
+      if ((turn || (drag && drag.p !== this.carrying)) && e.pointerType === "mouse" && e.buttons === 0) return up(e);
+      if (turn && e.pointerId === turn.id) {
+        const a = ringAngle(e, false);
+        if (a === null) return;
+        let deg = THREE.MathUtils.radToDeg(turn.ry0 + a - turn.a0);
+        const step = e.shiftKey ? 15 : 45;  // magnetic at every 45° (Shift: every 15°)
+        const near = Math.round(deg / step) * step;
+        if (Math.abs(deg - near) < (e.shiftKey ? 7.5 : 4)) deg = near;
+        if (this.setRotation(turn.p, THREE.MathUtils.degToRad(deg), false)) turn.moved = true;
+        return;
+      }
+      if (!drag && e.pointerType === "mouse") el.style.cursor = ringAngle(e, true) !== null ? "grab" : "";
+      if (!drag || e.pointerId !== drag.id) return;
+      this.raycaster.setFromCamera(this.ndc(e), this.activeCam());
+      const carryDrag = drag.p === this.carrying;
+      if (this.moveWithRay(drag.p, this.raycaster.ray.clone(), drag.offset, !carryDrag)) drag.moved = true;
+    });
+
     el.addEventListener("pointerup", up);
     el.addEventListener("pointercancel", up);
 
@@ -1425,6 +1550,9 @@ export class Stage extends EventTarget {
     const r = this.renderer;
     const cam = this.activeCam();
 
+    // red "doesn't fit" silhouettes are a warning: drawn on top, never hidden behind the photo's objects
+    const reds = this.productsVisible ? this.placed.filter((p) => p.red && p.root.visible) : [];
+    reds.forEach((p) => (p.root.visible = false));
     if (this.mode === "photo" && this.bgMat.uniforms.map.value) {
       // Resize offscreen product target to match full drawing buffer
       const dbSize = new THREE.Vector2();
@@ -1479,7 +1607,11 @@ export class Stage extends EventTarget {
         r.clear();
         r.render(this.bgScene, this.bgCam);
       }
-      // Pass 4: Crisp UI overlays (selection box, clearance lines, measure line)
+      // Pass 4: Crisp UI overlays (red silhouettes, selection box, clearance lines, measure line)
+      reds.forEach((p) => {
+        p.root.visible = true;
+        r.render(p.root, cam);
+      });
       r.render(this.overlayScene, cam);
     } else {
       r.clear();
@@ -1489,6 +1621,7 @@ export class Stage extends EventTarget {
         this.updateCeilingClip(cam);
         this.look.update(cam, this.scale, this.controls.target);
       }
+      reds.forEach((p) => (p.root.visible = true));
       r.render(this.scene, cam);
       r.render(this.overlayScene, cam);
     }
