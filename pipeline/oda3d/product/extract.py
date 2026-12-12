@@ -379,7 +379,9 @@ def ikea(info: ProductInfo, soup: BeautifulSoup, html: str) -> None:
             info.model_url = data.get("modelUrl")
             ms = {x["measurementType"]: x["value"] / 1000 for x in data.get("measurements", [])
                   if isinstance(x.get("value"), (int, float))}
-            w, h, d = ms.get("width") or ms.get("length"), ms.get("height"), ms.get("depth")
+            # beds, rugs, tables: width + length (no depth); the length is then the depth (MALM: 168 x 211 cm)
+            w, h = ms.get("width") or ms.get("length"), ms.get("height")
+            d = ms.get("depth") or (ms.get("length") if ms.get("width") else None)
             if w and h:
                 info.model_dims = [w, h, d or w]
                 for ax, v in (("width", w), ("height", h), ("depth", d)):

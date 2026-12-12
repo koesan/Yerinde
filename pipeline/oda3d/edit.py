@@ -995,8 +995,14 @@ class PlaneMosaic:
                 if dbg0:
                     cv2.imwrite(f"{dbg0}/pre_{k}.png", cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
                     np.save(f"{dbg0}/need_{k}.npy", need)
-                grid = _lama_fill(grid, need)
-                grid = self._color_match(grid, need, have)
+                real_have, painted = have, need
+                if os.environ.get("ODA3D_FILL", "moebius") != "lama":
+                    grid, have, need = self._view_fill(grid, have, need, holes, removal, log)
+                if need.any():
+                    grid = _photo_fill(grid, need, log, big=True)
+                # the photo fill takes its colours from whatever surrounds the hole in that view (a curtain
+                # greys the floor): give every painted cell the colour statistics of the real plane around it
+                grid = self._color_match(grid, painted, real_have)
         self.grid, self.have = grid, have
         self.ok = True
         log(f"[edit] {PLANES[k - 1]}: {hole.sum()} cells under the object, {real.sum() / max(1, hole.sum()):.0%} seen "
@@ -1006,6 +1012,91 @@ class PlaneMosaic:
             g2 = grid.copy()
             g2[need] = (g2[need] * 0.6 + np.array([90, 0, 90])).clip(0, 255).astype(np.uint8)
             cv2.imwrite(f"{dbg}/mosaic_{k}.jpg", cv2.cvtColor(g2, cv2.COLOR_RGB2BGR))
+
+    def _view_fill(self, grid, have, need, holes, removal, log, max_views: int = 3):
+        """Never-seen cells painted in a real photo, then written back onto the plane.
+
+        A diffusion inpainter given the rectified plane (a top-down floor) invents windows and rooms: it was
+        trained on perspective photos. So the photo that sees most of the unseen area (frontally enough) is
+        filled instead: its hole pixels first get the mosaic's real cells, Moebius paints the rest in the
+        photo's own perspective, and those pixels go back into the mosaic, which every photo then samples
+        (one consistent fill for all views). Up to max_views photos for parts one view cannot see; LaMa
+        keeps what is left (a sliver no photo frames)."""
+        r = self.r
+        Hg, Wg = self.shape
+        flat = np.nonzero(need.ravel())[0]
+        G = self.G[flat]
+        todo = np.ones(len(flat), bool)
+        tried = set()
+        for _ in range(max_views):
+            best, bj = 0.0, None
+            for j, h in holes.items():
+                if j in tried:
+                    continue
+                u, v, z, ok = r.project(j, G, "photo")
+                ok &= todo
+                ok[ok] = h[v[ok], u[ok]]
+                ray = G[ok] - r.c2w(j)[:3, 3]
+                cos = np.abs(ray @ self.n) / (np.linalg.norm(ray, axis=1) + 1e-9)
+                sc = float((cos > 0.3).sum() * np.clip(cos, 0, 1).mean()) if len(cos) else 0.0
+                if sc > best:
+                    best, bj = sc, j
+            if bj is None or best < max(200, 0.05 * todo.sum()):
+                break
+            tried.add(bj)
+            self.grid, self.have, self.ok = grid, have, True  # paint() reads them
+            img = r.img(bj)
+            R = removal.get(bj, holes[bj])
+            painted, known = self._paint_known(bj, img, R)
+            hole = R & ~known
+            if hole.sum() < 30:
+                continue
+            filled = _photo_fill(painted, hole, log)
+            dbg = os.environ.get("ODA3D_EDIT_DEBUG")
+            if dbg:
+                hv = painted.copy()
+                hv[hole] = (255, 0, 255)
+                cv2.imwrite(f"{dbg}/vf_{self.k}_{bj}.jpg", cv2.cvtColor(np.hstack([hv, filled]), cv2.COLOR_RGB2BGR))
+            u, v, z, ok = r.project(bj, G, "photo")
+            ok &= todo
+            ok[ok] = holes[bj][v[ok], u[ok]]
+            idx = np.nonzero(ok)[0]
+            col = _sample_pts(filled, u[idx].astype(np.float32), v[idx].astype(np.float32)).astype(np.float32)
+            c, vis, _ = self._look(bj, R)  # photo bj -> mosaic exposure
+            both = vis & have
+            if both.sum() > 150:
+                col *= np.clip(np.median(grid[both].astype(np.float32) + 4, 0)
+                               / np.median(c[both].astype(np.float32) + 4, 0), 0.6, 1.6)
+            gy, gx = np.unravel_index(flat[idx], (Hg, Wg))
+            grid = grid.copy()
+            grid[gy, gx] = np.clip(col, 0, 255).astype(np.uint8)
+            got = np.zeros((Hg, Wg), bool)
+            got[gy, gx] = True
+            got = cv2.morphologyEx(got.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) > 0
+            # closing fills single-cell gaps between projected pixels (photo coarser than the grid)
+            gap = got & need & ~np.isin(np.arange(Hg * Wg), flat[idx]).reshape(Hg, Wg)
+            if gap.any():
+                grid[gap] = cv2.medianBlur(grid, 3)[gap]
+            have = have | got
+            todo[idx] = False
+            need = need & ~got
+            log(f"[edit] {PLANES[self.k - 1]}: {len(idx)} never-seen cells painted in photo {bj} (Moebius)")
+        return grid, have, need
+
+    def _paint_known(self, i: int, img: np.ndarray, R: np.ndarray):
+        """Photo i with its hole pixels on this plane taken from the mosaic's known cells."""
+        known = np.zeros(img.shape[:2], bool)
+        if i not in self.pix:
+            return img.copy(), known
+        v, u, A, B = self.pix[i]
+        gx = np.clip(((A - self.a0) / self.res).astype(int), 0, self.shape[1] - 1)
+        gy = np.clip(((B - self.b0) / self.res).astype(int), 0, self.shape[0] - 1)
+        k = self.have[gy, gx]
+        out, _ = self.paint(i, img, R)
+        res = img.copy()
+        res[v[k], u[k]] = out[v[k], u[k]]
+        known[v[k], u[k]] = True
+        return res, known
 
     @staticmethod
     def _color_match(grid: np.ndarray, need: np.ndarray, have: np.ndarray) -> np.ndarray:
@@ -1105,29 +1196,50 @@ def _fill(r: RoomData, i: int, R: np.ndarray, kind: np.ndarray, mosaics: dict) -
     return img
 
 
-def _photo_fill(img: np.ndarray, hole: np.ndarray, log=print) -> np.ndarray:
+def _photo_fill(img: np.ndarray, hole: np.ndarray, log=print, big: bool | None = None) -> np.ndarray:
     """What the plane mosaics did not cover: Moebius (removal-trained diffusion, ~7 dB closer to hidden real
     surfaces than LaMa here, see moebius.py), LaMa when it cannot run. ODA3D_FILL=lama keeps LaMa only."""
     if os.environ.get("ODA3D_FILL", "moebius") != "lama":
         try:
-            return _moebius_fill(img, hole, log)
+            return _moebius_fill(img, hole, log, big)
         except Exception as exc:  # no network on first use, out of GPU memory, ...
             log(f"[edit] Moebius kullanılamadı ({str(exc)[:120]}), LaMa ile dolduruluyor")
     return _lama_fill(img, hole)
 
 
-def _moebius_fill(img: np.ndarray, hole: np.ndarray, log=print) -> np.ndarray:
+BIG_HOLE = 0.015   # share of the photo above which a hole is "big" (an armchair, not a slipper)
+REFINE = 0.65      # Moebius strength over a LaMa base for big holes
+
+
+def _moebius_fill(img: np.ndarray, hole: np.ndarray, log=print, big: bool | None = None) -> np.ndarray:
     """Moebius on a crop around the hole: it works at 512 px, so the crop keeps half the hole size as context
-    on each side (the hole stays large in its view) instead of LaMa's wide window."""
+    on each side (the hole stays large in its view) instead of LaMa's wide window.
+
+    Small holes: Moebius from pure noise (strength 1), the sharpest and closest to the hidden real surface.
+    Big holes (> BIG_HOLE of the photo, or big=True): from pure noise it invents things to put there (clothes,
+    a cabinet, debris where an armchair stood); LaMa first lays down the calm continuation of floor and wall,
+    then Moebius re-draws it at strength 0.65 (SDEdit, Meng et al. 2022): real texture and light, the LaMa
+    layout kept. Measured on hidden real patches: LaMa 25.7/22.6/23.6 dB, this 31.9/27.8/29.7 dB, pure
+    Moebius 33.2/28.7/30.0 dB, but no invented objects on big holes or on rectified plane textures."""
     from . import moebius
 
+    if not hole.any():
+        return img
+    if big is None:
+        big = hole.sum() > BIG_HOLE * hole.size
     ys, xs = np.nonzero(hole)
     H, W = hole.shape
     m = int(max(64, 0.5 * max(np.ptp(ys) + 1, np.ptp(xs) + 1)))
     y0, y1 = max(0, ys.min() - m), min(H, ys.max() + m + 1)
     x0, x1 = max(0, xs.min() - m), min(W, xs.max() + m + 1)
+    crop, hc = img[y0:y1, x0:x1], hole[y0:y1, x0:x1]
+    if big:
+        base = _lama_fill(crop, hc)
+        res = moebius.inpaint(base, hc, steps=20, strength=REFINE, log=log)  # 20 x 0.65 = 13 denoising steps
+    else:
+        res = moebius.inpaint(crop, hc, log=log)
     out = img.copy()
-    out[y0:y1, x0:x1] = moebius.inpaint(img[y0:y1, x0:x1], hole[y0:y1, x0:x1], log=log)
+    out[y0:y1, x0:x1] = res
     return out
 
 

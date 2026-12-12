@@ -279,3 +279,22 @@ def test_glb_webp_textures_become_png(tmp_path):
     m = trimesh.load(p, force="mesh")
     img = np.array(m.visual.material.baseColorTexture.convert("RGB"))
     assert img.shape[:2] == (32, 32) and np.all(img[..., 0] == 200)
+
+
+def test_ikea_bed_length_is_depth(monkeypatch):
+    """IKEA gives beds width + length (no depth): the length is the depth, not a copy of the width."""
+    from bs4 import BeautifulSoup
+
+    from oda3d.product import extract as E, fetch
+
+    def fake(url, **k):
+        if "/exists/" in url:
+            return {"exists": True}
+        return {"modelUrl": "https://example.invalid/m.glb", "measurements": [
+            {"measurementType": "length", "value": 2110}, {"measurementType": "height", "value": 1000},
+            {"measurementType": "width", "value": 1680}, {"measurementType": "mattress width", "value": 1520}]}
+
+    monkeypatch.setattr(fetch, "get_json", fake)
+    info = E.ProductInfo(url="https://www.ikea.com/us/en/p/malm-bed-frame-white-luroey-s29009482/", site="ikea.com")
+    E.ikea(info, BeautifulSoup("", "lxml"), "")
+    assert info.model_dims == [1.68, 1.0, 2.11]

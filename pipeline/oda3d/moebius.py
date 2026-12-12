@@ -124,7 +124,7 @@ def unload():
             torch.cuda.empty_cache()
 
 
-def inpaint(img: np.ndarray, hole: np.ndarray, steps: int = STEPS, log=print) -> np.ndarray:
+def inpaint(img: np.ndarray, hole: np.ndarray, steps: int = STEPS, log=print, strength: float = 1.0) -> np.ndarray:
     """img HxWx3 uint8, hole HxW bool -> img with the hole filled (outside unchanged but for a 3 px feather).
     Raises when Moebius cannot run (no network on first use, out of memory); the caller falls back to LaMa."""
     import torch
@@ -141,7 +141,7 @@ def inpaint(img: np.ndarray, hole: np.ndarray, steps: int = STEPS, log=print) ->
         pad = (py // 2, py - py // 2, px // 2, px - px // 2)
         sq = cv2.copyMakeBorder(img, *pad, cv2.BORDER_REFLECT_101)
         hq = cv2.copyMakeBorder(hole.astype(np.uint8), *pad, cv2.BORDER_CONSTANT, value=0) > 0
-        res = inpaint(sq, hq, steps, log)
+        res = inpaint(sq, hq, steps, log, strength)
         return res[pad[0]:pad[0] + H, pad[2]:pad[2] + W]
     with _lock:
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -154,7 +154,7 @@ def inpaint(img: np.ndarray, hole: np.ndarray, steps: int = STEPS, log=print) ->
             hm_in = hm_in.point(lambda x: 255 if x > 0 else 0)  # any covered pixel is hole: nothing of the object stays
             out = pipe([im_in], [hm_in], image_size=SIZE,
                        num_steps=steps, guidance_scale=CFG, paste=True, compensate=False, noise_offset=NOISE_OFFSET,
-                       strength=1.0)[0]
+                       strength=strength)[0]
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
             raise

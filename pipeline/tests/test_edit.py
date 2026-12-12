@@ -36,9 +36,9 @@ def test_photo_fill_falls_back_to_lama(monkeypatch):
 
     from oda3d import edit, moebius
 
-    img = np.full((64, 64, 3), 100, np.uint8)
-    hole = np.zeros((64, 64), bool)
-    hole[20:40, 20:40] = True
+    img = np.full((128, 128, 3), 100, np.uint8)
+    hole = np.zeros((128, 128), bool)
+    hole[60:64, 60:64] = True  # small hole (< BIG_HOLE of the picture): Moebius alone
     calls = []
     monkeypatch.setattr(edit, "_lama_fill", lambda im, h: calls.append("lama") or im)
 
@@ -48,9 +48,15 @@ def test_photo_fill_falls_back_to_lama(monkeypatch):
     monkeypatch.setattr(moebius, "inpaint", broken)
     edit._photo_fill(img, hole, log=lambda *_: None)
     assert calls == ["lama"]
-    monkeypatch.setattr(moebius, "inpaint", lambda im, h, log=None: calls.append("moebius") or im)
+    monkeypatch.setattr(moebius, "inpaint", lambda im, h, log=None, strength=1.0, **k: calls.append(("moebius", strength)) or im)
     edit._photo_fill(img, hole, log=lambda *_: None)
-    assert calls == ["lama", "moebius"]                 # Moebius first when it runs
+    assert calls == ["lama", ("moebius", 1.0)]          # Moebius first when it runs
+    big = np.zeros_like(hole)
+    big[20:80, 20:80] = True
+    calls.clear()
+    edit._photo_fill(img, big, log=lambda *_: None)
+    assert calls == ["lama", ("moebius", edit.REFINE)]  # big hole: LaMa layout, Moebius re-draws it
+    calls[:] = ["lama", ("moebius", 1.0)]
     monkeypatch.setenv("ODA3D_FILL", "lama")
     edit._photo_fill(img, hole, log=lambda *_: None)
-    assert calls == ["lama", "moebius", "lama"]         # ODA3D_FILL=lama keeps LaMa only
+    assert calls == ["lama", ("moebius", 1.0), "lama"]  # ODA3D_FILL=lama keeps LaMa only

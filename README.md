@@ -302,8 +302,17 @@ faces 8–30 cm from real surfaces and texturing them 1 cm inside so real surfac
 
   \* SD1.5 models give NaN in fp16 on GTX 16xx and do not fit in 4 GB in fp32. On real removals PowerPaint
   sometimes picks the most sensible content (a radiator under the window) but BrushNetX often paints new objects;
-  on the 5 mm plane mosaics every diffusion model invents scenery, so the mosaics stay on LaMa. Moebius' official
-  strength 0.99 lets the removed object leak back as a ghost; strength 1.0 fixes that.
+  Moebius' official strength 0.99 lets the removed object leak back as a ghost; strength 1.0 fixes that.
+
+  Big holes (> 1.5 % of the photo, e.g. an armchair) and never-seen plane cells: pure Moebius invents things there
+  (clothes, a cabinet, debris), and on the rectified plane images it paints whole scenes. So LaMa lays down the
+  layout first and Moebius re-draws it at strength 0.65 (SDEdit): 31.9 / 27.8 / 29.7 dB on the patches above, no
+  invented objects. Never-seen plane cells are painted that way in the photo that sees them best (real
+  perspective, which the models were trained on), written back into the mosaic so every photo shows the same
+  fill, then colour-matched to the real plane around them. Tried and dropped: copying the real surface
+  (shift-map exemplar fill: copies whole objects in perspective photos), and Moebius over the 3D room's unseen
+  texture views (no visible gain, 4x the time); the 3D room's biggest flaws are geometry holes on glossy black
+  surfaces (TV, speakers, piano), not the texture fill.
 
 ## Products
 `web/public/products/products.json` + GLB files. The demo PBR catalog (with procedural wood, fabric, marble, and
