@@ -282,12 +282,22 @@ class ProductService:
             work.mkdir(exist_ok=True)
             inp = GenInput(d / "images" / "input.png", work, model_url=info.model_url, referer=info.url,
                            gpu_lock=self.gpu_lock)
+            try:  # the object-selection model (same process) leaves the GPU for the 3D model
+                import sys
+
+                if "oda3d.edit" in sys.modules:
+                    sys.modules["oda3d.edit"].unload()
+            except Exception:
+                pass
             res = generate(inp, log=log)
             src = res.glb
             if not res.textured:
                 self._stage(job, "Fotoğraftan doku giydiriliyor")
-                rgba = np.array(Image.open(inp.cutout_png).convert("RGBA"))
-                bake.bake_from_photo(res.glb, rgba, work / "textured.glb", log=log)
+                rgba = np.array(Image.open(d / "images" / "cutout.png").convert("RGBA"))
+                from . import images
+
+                extra = images.other_views(d / "images", rgba, log=log)
+                bake.bake_from_photo(res.glb, rgba, work / "textured.glb", log=log, extra=extra)
                 src = work / "textured.glb"
             self._stage(job, "Gerçek ölçüye getiriliyor")
             prod = self.get(pid) or prod

@@ -197,3 +197,85 @@ def test_bake_projects_the_photo(tmp_path):
     right = front & (m.vertices[:, 0] > 0.3)
     assert (col[left, 0] > col[left, 2]).mean() > 0.9     # the left of the shape got the photo's red
     assert (col[right, 2] > col[right, 0]).mean() > 0.9
+
+
+def test_mirror_plane_only_for_symmetric_shapes():
+    from oda3d.product.bake import mirror_plane
+
+    box = trimesh.creation.box((0.8, 0.9, 0.6))
+    box.apply_translation([0.1, 0.45, 0])
+    box = box.subdivide().subdivide()
+    x = mirror_plane(box)
+    assert x is not None and abs(x - 0.1) < 0.01             # finds the plane, wherever the shape sits
+    bump = trimesh.creation.box((0.3, 0.3, 0.3))
+    bump.apply_translation([0.65, 0.2, 0])                   # an arm on one side only
+    lopsided = trimesh.util.concatenate([box, bump.subdivide().subdivide()])
+    assert mirror_plane(lopsided) is None
+
+
+def test_harmonic_fill_blends_the_seen_colours():
+    from oda3d.product.bake import _harmonic
+
+    m = trimesh.creation.icosphere(subdivisions=3, radius=1.0)
+    z = m.vertices[:, 2]
+    col = np.zeros((len(m.vertices), 3))
+    col[z > 0.5] = [200, 40, 40]          # seen front: red
+    col[z < -0.5] = [40, 40, 200]         # seen back: blue
+    conf = (np.abs(z) > 0.5).astype(float)
+    out = _harmonic(m, col, conf)
+    assert np.allclose(out[conf > 0], col[conf > 0])          # seen colours stay
+    mid = np.abs(z) < 0.1
+    assert np.all((out[mid, 0] > 60) & (out[mid, 0] < 180))   # the unseen band is a smooth blend, no holes
+    assert np.all(np.abs(out[mid, 0] + out[mid, 2] - 240) < 20)
+
+
+def _webp_glb(tmp_path):
+    """A textured GLB whose texture is stored as EXT_texture_webp (as the TRELLIS.2 Space exports it)."""
+    import io
+    import json
+    import struct
+
+    from PIL import Image
+
+    box = trimesh.creation.box((1, 1, 1))
+    tex = np.zeros((32, 32, 3), np.uint8)
+    tex[..., 0] = 200
+    box.visual = trimesh.visual.TextureVisuals(uv=np.random.default_rng(0).random((len(box.vertices), 2)),
+                                               image=Image.fromarray(tex))
+    p = tmp_path / "png.glb"
+    trimesh.Scene(box).export(p)
+    data = p.read_bytes()
+    jlen = struct.unpack_from("<I", data, 12)[0]
+    js = json.loads(data[20:20 + jlen])
+    blen = struct.unpack_from("<I", data, 20 + jlen)[0]
+    bin_ = bytearray(data[28 + jlen:28 + jlen + blen])
+    im = js["images"][0]
+    buf = io.BytesIO()
+    Image.fromarray(tex).save(buf, "WEBP", lossless=True)
+    webp = buf.getvalue()
+    bin_ += b"\0" * ((-len(bin_)) % 4)
+    js["bufferViews"].append({"buffer": 0, "byteOffset": len(bin_), "byteLength": len(webp)})
+    bin_ += webp
+    bin_ += b"\0" * ((-len(bin_)) % 4)
+    im["bufferView"], im["mimeType"] = len(js["bufferViews"]) - 1, "image/webp"
+    for t in js["textures"]:
+        t["extensions"] = {"EXT_texture_webp": {"source": t.pop("source")}}
+    js["extensionsUsed"] = js.get("extensionsUsed", []) + ["EXT_texture_webp"]
+    js["buffers"][0]["byteLength"] = len(bin_)
+    jb = json.dumps(js).encode()
+    jb += b" " * ((-len(jb)) % 4)
+    out = tmp_path / "webp.glb"
+    out.write_bytes(b"glTF" + struct.pack("<II", 2, 28 + len(jb) + len(bin_)) + struct.pack("<I", len(jb)) + b"JSON"
+                    + jb + struct.pack("<I", len(bin_)) + b"BIN\0" + bytes(bin_))
+    return out
+
+
+def test_glb_webp_textures_become_png(tmp_path):
+    from oda3d.product.generators import glb_webp_to_png
+
+    p = _webp_glb(tmp_path)
+    assert glb_webp_to_png(p) == 1
+    assert glb_webp_to_png(p) == 0                     # nothing left to convert
+    m = trimesh.load(p, force="mesh")
+    img = np.array(m.visual.material.baseColorTexture.convert("RGB"))
+    assert img.shape[:2] == (32, 32) and np.all(img[..., 0] == 200)

@@ -292,9 +292,9 @@ export async function loadFloorSeen(room: Room): Promise<Uint8Array | null> {
 // ------------------------------------------------------------------ removing real objects
 
 export interface SegOption { overlay: string; score: number; size_cm: number[] | null; floor: number; wall: number }
-export const segmentObject = (slug: string, body: { view: number; points: number[][]; labels: number[] }) =>
-  postJSON<{ best: number; options: SegOption[] }>(`/api/rooms/${encodeURIComponent(slug)}/segment`, body);
-export const removeObject = (slug: string, body: { view: number; points: number[][]; labels: number[]; option: number }) =>
+export const segmentObject = (slug: string, body: { view: number; points: number[][]; labels: number[]; stroke?: number[][] | null }) =>
+  postJSON<{ best: number; mode: "click" | "lasso" | "scribble"; options: SegOption[] }>(`/api/rooms/${encodeURIComponent(slug)}/segment`, body);
+export const removeObject = (slug: string, body: { view: number; points: number[][]; labels: number[]; stroke?: number[][] | null; option: number }) =>
   postJSON<{ job: string }>(`/api/rooms/${encodeURIComponent(slug)}/remove`, body);
 export interface EditJob { id: string; status: "queued" | "running" | "done" | "error"; error: string | null; log: string[]; result: { size_cm: number[] | null } | null }
 export const editJob = (id: string) => fetchJSON<EditJob>(`/api/edits/${encodeURIComponent(id)}`);

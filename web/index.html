@@ -177,17 +177,18 @@
 
           <!-- removing a real object: selection preview + bar -->
           <img id="erase-ov" class="erase-ov" alt="" hidden />
+          <svg id="erase-draw" class="erase-draw" style="display:none" preserveAspectRatio="none"><polyline id="erase-line" /></svg>
           <div id="erase-pts" class="erase-pts" hidden></div>
           <div id="erase-bar" class="erase-bar" hidden>
             <div class="eb-main">
               <div class="eb-text">
-                <b id="eb-title">Kaldırmak istediğin eşyaya tıkla</b>
-                <small id="eb-sub">Eşya bütün fotoğraflardan silinir, yeri boşalır ve oraya yeni ürün koyabilirsin.</small>
+                <b id="eb-title">Kaldırmak istediğin eşyanın etrafını çiz</b>
+                <small id="eb-sub">Parmağınla ya da fareyle eşyanın çevresini çiz (üstünü karalamak ya da tıklamak da olur). Eşya bütün fotoğraflardan silinir, yeri boşalır.</small>
               </div>
               <div class="eb-progress" id="eb-progress" hidden><div class="pbar indet"><i></i></div></div>
             </div>
             <div class="eb-actions" id="eb-actions">
-              <div class="seg small" id="eb-mode" title="Seçime ekle / seçimden çıkar (Alt + tık da çıkarır)">
+              <div class="seg small" id="eb-mode" title="Tıklayarak seçime ekle / seçimden çıkar (Alt + tık da çıkarır)">
                 <button data-l="1" class="on"><i data-icon="plus"></i>Ekle</button>
                 <button data-l="0"><i data-icon="minus"></i>Çıkar</button>
               </div>

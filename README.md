@@ -278,6 +278,32 @@ faces 8–30 cm from real surfaces and texturing them 1 cm inside so real surfac
 - **Ölç:** click two points. If a known length (door ≈ 80–90 cm) is off, enter the real value → **Ölçeği düzelt**.
 - **AR** next to a product: live AR on the phone (Android Scene Viewer / iOS Quick Look, true scale).
 - **Kendi 3D modelini ekle:** any GLB in meters, +Y up, front facing +Z, origin on the floor at the center.
+- **Eşyayı odadan kaldır** (`pipeline/oda3d/edit.py`): **draw around** the item with the mouse or a finger, as
+  when cutting out an object in a phone photo app (a click still works; the **Çıkar** button or Alt-click excludes a part). A closed line
+  is a lasso: [SAM 2.1](https://github.com/facebookresearch/sam2) (Apache-2.0, `hiera-large` on the GPU, ~1.4 GB,
+  `hiera-small` on the CPU; `ODA3D_SAM=small` forces the small one) gets the box around the line plus depth cues
+  (points close to the surface under the line are the object, farther wall/floor points are not) and the result is
+  clipped to the drawn area; an open stroke is a scribble along the object. Candidates are ranked by how well they
+  fill the line without running along it. SAM is released after 60 s idle and before room/3D jobs (4 GB GPUs).
+  **Kaldır** cuts the item out of the 3D room, frees its voxels and fills what was behind it; undo is
+  newest-first. Floor and walls come from a plane mosaic shared by all photos (real pixels from every photo that saw
+  the spot, LaMa where none did); the rest is filled per photo by
+  [Moebius](https://github.com/hustvl/Moebius) (hustvl, ECCV 2026, HUSTVL License 1.0, 0.22B removal diffusion;
+  `oda3d/moebius.py`, code from a pinned commit + weights ~1.2 GB fetched on first use; LaMa when it cannot run,
+  `ODA3D_FILL=lama` for LaMa only). Measured on hidden real door/floor patches of a test room (PSNR in the hole,
+  GTX 1650 4 GB):
+
+  | fill | door | floor | floor 2 | time / fill |
+  |---|---|---|---|---|
+  | LaMa (big-lama) | 25.7 | 22.6 | 23.6 | ~2 s GPU |
+  | **Moebius** (`pretrained`, strength 1.0, 10 DDIM steps) | **33.2** | **28.7** | **30.0** | ~7 s GPU |
+  | PowerPaint v2-1 (removal task prompt, 25 UniPC steps) | 31.2 | 27.1 | 28.1 | ~6.5 min CPU* |
+  | BrushNetX (BrushEdit, "empty room" prompt, 25 steps) | 32.1 | 25.4 | 29.0 | ~4.5 min CPU* |
+
+  \* SD1.5 models give NaN in fp16 on GTX 16xx and do not fit in 4 GB in fp32. On real removals PowerPaint
+  sometimes picks the most sensible content (a radiator under the window) but BrushNetX often paints new objects;
+  on the 5 mm plane mosaics every diffusion model invents scenery, so the mosaics stay on LaMa. Moebius' official
+  strength 0.99 lets the removed object leak back as a ghost; strength 1.0 fixes that.
 
 ## Products
 `web/public/products/products.json` + GLB files. The demo PBR catalog (with procedural wood, fabric, marble, and
@@ -299,9 +325,12 @@ schema.org/OpenGraph). Two stages:
    pointer until you click.
 2. **3D model (background, one at a time).** `generators.py` tries, in order: the shop's own GLB (IKEA, exact
    size) → paid APIs if a key is set (Tripo, Meshy, fal.ai) → our Colab worker → free Hugging Face Spaces
-   (Hunyuan3D-2.1, 2mv) → this computer's GPU (Hunyuan3D-2mini turbo, child process under the GPU lock).
-   Free providers return a bare shape: `bake.py` projects the photo onto it (silhouette registration, ray-cast
-   visibility, hidden sides from the product's main color). `normalize.py` turns it upright, faces it +Z (footprint
+   ([TRELLIS.2](https://github.com/microsoft/TRELLIS.2), MIT: shape **and** PBR texture; then Hunyuan3D-2.1, 2mv)
+   → this computer's GPU (Hunyuan3D-2mini turbo, child process under the GPU lock). A provider whose free quota is
+   used up is skipped. Shape-only providers get their texture from `bake.py`: the main photo is registered by
+   silhouette, other gallery photos of the product that show new sides are added when their pose and colours agree
+   (a colour variant is rejected), a mirror-symmetric shape copies the seen side to the hidden one, and what is still
+   unseen is a smooth (harmonic) blend of the seen colours with the fabric grain kept. `normalize.py` turns it upright, faces it +Z (footprint
    rectangle + the shop's width/depth ratio), stands it on y = 0 and scales it to the exact size. The app swaps the
    stand-in for the model in place.
 
@@ -312,7 +341,7 @@ Files: `data/products/<id>/` (product.json, proxy.glb, base.glb, model.glb, imag
 **Free 3D, quota:** anonymous Hugging Face ZeroGPU calls are limited to a few per day per IP. Add a free HF token
 (⚙ *3D servisleri* in the app, or `HF_TOKEN`), run `notebooks/oda3d_product_colab.ipynb` on a free T4 and paste its
 `gradio.live` link, or use local generation (`pip install --no-deps git+https://github.com/Tencent/Hunyuan3D-2.git`
-+ `diffusers einops omegaconf accelerate pymeshlab`; the 2mini-turbo weights, ~4 GB, download on first use).
++ `diffusers einops omegaconf accelerate pymeshlab`; the 2mini-turbo weights, ~2.9 GB, download on first use).
 API keys typed in the app are stored in `data/keys.json` (owner-only) and override nothing set in the environment.
 When a shop refuses automated visits, drag the **«Oda3D'ye ekle»** bookmark (same dialog) to the bookmarks bar
 and click it on the product page: the page is sent from your own browser.

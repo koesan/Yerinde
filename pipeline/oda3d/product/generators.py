@@ -5,7 +5,9 @@
                  TRIPO_API_KEY  (Tripo, tripo3d.ai)      MESHY_API_KEY (Meshy, meshy.ai)
                  FAL_KEY        (fal.ai: Hunyuan3D / TRELLIS hosted)
     colab      our Colab notebook (free T4, no quota): ODA3D_COLAB_URL = its Gradio share link
-    free       Hugging Face ZeroGPU Spaces (shape only; the texture is projected from the photo in bake.py):
+    free       Hugging Face ZeroGPU Spaces:
+                 microsoft/TRELLIS.2     (shape + PBR texture, the best free result)
+               then shape only (the texture is projected from the photos in bake.py):
                  tencent/Hunyuan3D-2.1   (best free shape, ~20 s GPU)
                  tencent/Hunyuan3D-2mv   (turbo, ~3 s GPU; front view)
                Anonymous calls share a small daily GPU quota per IP; a free HF account (HF_TOKEN) has more.
@@ -123,6 +125,114 @@ class HFSpaceShape(Generator):
         return GenResult(out, False, self.name, time.time() - t)
 
 
+def glb_webp_to_png(path: Path) -> int:
+    """Re-encode EXT_texture_webp textures of a GLB as PNG in place (every glTF reader understands PNG).
+    -> number of images converted."""
+    import io
+    import json as _json
+    import struct
+
+    from PIL import Image
+
+    data = path.read_bytes()
+    if data[:4] != b"glTF":
+        return 0
+    jlen = struct.unpack_from("<I", data, 12)[0]
+    js = _json.loads(data[20:20 + jlen])
+    off = 20 + jlen
+    bin_ = b""
+    if off < len(data):
+        blen = struct.unpack_from("<I", data, off)[0]
+        bin_ = data[off + 8:off + 8 + blen]
+    n = 0
+    images = js.get("images", [])
+    views = js.setdefault("bufferViews", [])
+    for im in images:
+        if im.get("mimeType") != "image/webp" or "bufferView" not in im:
+            continue
+        bv = views[im["bufferView"]]
+        raw = bin_[bv.get("byteOffset", 0):bv.get("byteOffset", 0) + bv["byteLength"]]
+        buf = io.BytesIO()
+        Image.open(io.BytesIO(raw)).save(buf, "PNG")
+        png = buf.getvalue()
+        pad = (-len(bin_)) % 4
+        bin_ += b"\0" * pad
+        views.append({"buffer": 0, "byteOffset": len(bin_), "byteLength": len(png)})
+        bin_ += png
+        im["bufferView"], im["mimeType"] = len(views) - 1, "image/png"
+        n += 1
+    if not n:
+        return 0
+    for tex in js.get("textures", []):
+        ext = tex.get("extensions", {}).pop("EXT_texture_webp", None)
+        if ext is not None and "source" not in tex:
+            tex["source"] = ext["source"]
+        if not tex.get("extensions"):
+            tex.pop("extensions", None)
+    for key in ("extensionsUsed", "extensionsRequired"):
+        if key in js:
+            js[key] = [e for e in js[key] if e != "EXT_texture_webp"]
+            if not js[key]:
+                js.pop(key)
+    bin_ += b"\0" * ((-len(bin_)) % 4)
+    js.setdefault("buffers", [{}])[0]["byteLength"] = len(bin_)
+    jb = _json.dumps(js, separators=(",", ":")).encode()
+    jb += b" " * ((-len(jb)) % 4)
+    out = b"glTF" + struct.pack("<II", 2, 12 + 8 + len(jb) + 8 + len(bin_))
+    out += struct.pack("<I", len(jb)) + b"JSON" + jb + struct.pack("<I", len(bin_)) + b"BIN\0" + bin_
+    path.write_bytes(out)
+    return n
+
+
+class TrellisSpace(Generator):
+    """Microsoft TRELLIS.2 (MIT) on its official ZeroGPU Space: shape AND PBR texture from one photo, the best
+    free option (a ZeroGPU quota per IP / HF account applies; a free HF_TOKEN raises it)."""
+    name, kind = "TRELLIS.2 (ücretsiz, dokulu)", "free"
+    space = "microsoft/TRELLIS.2"
+
+    def generate(self, inp, log=print):
+        import numpy as np
+        from gradio_client import Client, handle_file
+        from PIL import Image
+
+        t = time.time()
+        # the Space's own preprocessing, done here: square crop around the object, colour premultiplied by alpha
+        im = np.array(Image.open(inp.cutout_png).convert("RGBA")).astype(np.float32) / 255
+        ys, xs = np.nonzero(im[..., 3] > 0.8)
+        if not len(xs):
+            raise RuntimeError("ürün görseli boş")
+        cx, cy = (xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2
+        r = max(xs.max() - xs.min(), ys.max() - ys.min()) / 2 + 2
+        pad = int(r) + 4
+        im = np.pad(im, ((pad, pad), (pad, pad), (0, 0)))
+        cx, cy = cx + pad, cy + pad
+        crop = im[int(cy - r):int(cy + r), int(cx - r):int(cx + r)]
+        rgb = (crop[..., :3] * crop[..., 3:4] * 255).astype(np.uint8)
+        src = inp.work / "trellis_in.png"
+        Image.fromarray(rgb).resize((min(1024, rgb.shape[1]),) * 2, Image.LANCZOS).save(src)
+        try:
+            client = Client(self.space, token=_hf_token(), verbose=False, download_files=str(inp.work / "dl"))
+            res = client.predict(handle_file(str(src)), 1234, "1024",
+                                 7.5, 0.7, 12, 5.0,      # sparse structure
+                                 7.5, 0.5, 12, 3.0,      # shape
+                                 1.0, 0.0, 12, 3.0,      # texture
+                                 300000, 2048, api_name="/generate_glb")
+        except Exception as exc:
+            if _quota_msg(exc):
+                raise QuotaError(str(exc)) from exc
+            raise
+        path = res.get("value") if isinstance(res, dict) else res
+        if not path or not Path(path).exists():
+            raise RuntimeError("TRELLIS.2: model dosyası dönmedi")
+        out = inp.work / "raw.glb"
+        shutil.copy(path, out)
+        if glb_webp_to_png(out):
+            log("  dokular PNG'ye çevrildi")
+        # glTF is +Y up (the Space shows the model upright in a glTF viewer); which way it faces is found in
+        # normalize.orient (free yaw), as for every generated shape
+        return GenResult(out, True, self.name, time.time() - t)
+
+
 class ColabWorker(Generator):
     """Our own Colab notebook (notebooks/oda3d_product_colab.ipynb): Hunyuan3D-2.1 shape on a free T4,
     reachable through the Gradio share link it prints. Set ODA3D_COLAB_URL to that link."""
@@ -143,17 +253,23 @@ class ColabWorker(Generator):
         return GenResult(out, False, self.name, time.time() - t)
 
 
+def local_weights_cached() -> bool:
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        return isinstance(try_to_load_from_cache("tencent/Hunyuan3D-2mini",
+                                                 "hunyuan3d-dit-v2-mini-turbo/model.fp16.safetensors"), str)
+    except Exception:
+        return False
+
+
 def local_available() -> bool:
-    """hy3dgen installed, the Hunyuan3D-2mini turbo weights downloaded and a CUDA GPU present."""
+    """hy3dgen installed and a CUDA GPU present. The Hunyuan3D-2mini turbo weights (~2.9 GB) are downloaded
+    by the worker on first use (ODA3D_LOCAL_3D=0 turns local generation off)."""
     try:
         import importlib.util
 
         if importlib.util.find_spec("hy3dgen") is None:
-            return False
-        from huggingface_hub import try_to_load_from_cache
-
-        ok = try_to_load_from_cache("tencent/Hunyuan3D-2mini", "hunyuan3d-dit-v2-mini-turbo/model.fp16.safetensors")
-        if not isinstance(ok, str):
             return False
         import torch
 
@@ -178,6 +294,8 @@ class LocalHunyuan(Generator):
         t = time.time()
         out = inp.work / "raw.glb"
         with (inp.gpu_lock if inp.gpu_lock is not None else nullcontext()):
+            if not local_weights_cached():
+                log("  yerel 3D modeli ilk kez indiriliyor (~2.9 GB, bir kere)")
             log("  yerel GPU'da şekil üretiliyor (Hunyuan3D-2mini turbo)")
             r = subprocess.run([sys.executable, "-m", "oda3d.product.local_gen", str(inp.cutout_png), str(out)],
                                capture_output=True, text=True, timeout=1800,
@@ -327,6 +445,7 @@ PROVIDERS: list[Generator] = [
     RetailerGLB(),
     TripoAPI(), MeshyAPI(), FalAPI(),
     ColabWorker(),
+    TrellisSpace(),
     HFSpaceShape("tencent/Hunyuan3D-2.1", "Hunyuan3D-2.1 (ücretsiz)", steps=30),
     HFSpaceShape("tencent/Hunyuan3D-2mv", "Hunyuan3D-2mv turbo (ücretsiz)", mv=True, steps=5),
     LocalHunyuan(),

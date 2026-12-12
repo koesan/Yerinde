@@ -579,7 +579,12 @@ kbd { display: inline-block; min-width: 22px; padding: 1px 6px; border: 1px soli
 #photo-tools { display: flex; gap: 8px; align-items: center; }
 body.erase-mode #stage canvas { cursor: crosshair; }
 body.erase-mode #view-seg, body.erase-mode .fab, body.erase-mode #coach, body.erase-mode #fit-badge, body.erase-mode #legend { display: none !important; }
-.erase-ov, .erase-pts { position: absolute; pointer-events: none; z-index: 4; }
+.erase-ov, .erase-pts, .erase-draw { position: absolute; pointer-events: none; z-index: 4; }
+body.erase-mode #stage canvas { touch-action: none; }
+.erase-draw polyline {
+  fill: none; stroke: #fff; stroke-width: 3; vector-effect: non-scaling-stroke; stroke-linecap: round;
+  stroke-linejoin: round; filter: drop-shadow(0 0 2px rgba(0, 0, 0, .7)); stroke-dasharray: 8 6;
+}
 .erase-ov { object-fit: fill; animation: eo-in .18s ease-out; }
 @keyframes eo-in { from { opacity: 0; } to { opacity: 1; } }
 .erase-pts i {

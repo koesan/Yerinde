@@ -1228,13 +1228,13 @@ document.addEventListener("pointerdown", (e) => {  // tap outside the sheet clos
 
 const erase = {
   on: false, view: 0, points: [] as number[][], labels: [] as number[], options: [] as SegOption[], idx: -1,
-  label: 1, busy: false, req: 0,
+  label: 1, busy: false, req: 0, stroke: null as number[][] | null,
 };
 const slugOf = () => (stage.room?.id.startsWith("srv:") ? stage.room.id.slice(4) : null);
 
 function placeEraseOverlay() {
   const b = stage.photoBox();
-  for (const id of ["erase-ov", "erase-pts"]) {
+  for (const id of ["erase-ov", "erase-pts", "erase-draw"]) {
     Object.assign($(id).style, { left: `${b.left}px`, top: `${b.top}px`, width: `${b.width}px`, height: `${b.height}px` });
   }
 }
@@ -1244,6 +1244,7 @@ function renderErase() {
   $("erase-ov").hidden = !o;
   if (o) $<HTMLImageElement>("erase-ov").src = o.overlay;
   const p = stage.room?.meta.photos[erase.view];
+  drawStroke(erase.stroke, !o);
   $("erase-pts").hidden = !erase.points.length;
   $("erase-pts").innerHTML = p ? erase.points.map(([x, y], k) =>
     `<i class="${erase.labels[k] ? "pos" : "neg"}" style="left:${(x / p.width) * 100}%;top:${(y / p.height) * 100}%"></i>`).join("") : "";
@@ -1252,16 +1253,16 @@ function renderErase() {
   $("eb-undo").hidden = erase.busy || !!o || !edits;
   $("eb-title").textContent = erase.busy ? "Eşya kaldırılıyor…"
     : o ? (o.size_cm ? `Seçilen eşya · yaklaşık ${o.size_cm[0]} × ${o.size_cm[2]} × ${o.size_cm[1]} cm` : "Seçilen alan")
-    : "Kaldırmak istediğin eşyaya tıkla";
+    : "Kaldırmak istediğin eşyanın etrafını çiz";
   if (!erase.busy) {
     $("eb-sub").textContent = o
       ? (o.floor > 0.25 ? "Bu seçim zemine benziyor: eşyanın üstüne tıkla."
         : o.wall > 0.35 ? "Bu seçim duvara benziyor: eşyanın üstüne tıkla."
-        : "Eksik kalan yere tıkla, fazla seçilen yeri “Çıkar” ile düzelt. Hazırsa Kaldır.")
-      : "Eşya bütün fotoğraflardan silinir, yeri boşalır ve oraya yeni ürün koyabilirsin.";
+        : "Yanlışsa yeniden çiz; eksik ya da fazla yeri tıklayarak düzelt (Ekle / Çıkar). Hazırsa Kaldır.")
+      : "Parmağınla ya da fareyle eşyanın çevresini çiz (üstünü karalamak ya da tıklamak da olur). Eşya bütün fotoğraflardan silinir, yeri boşalır.";
   }
   $<HTMLButtonElement>("eb-go").disabled = erase.busy || !o;
-  $<HTMLButtonElement>("eb-clear").disabled = erase.busy || !erase.points.length;
+  $<HTMLButtonElement>("eb-clear").disabled = erase.busy || (!erase.points.length && !erase.stroke);
   $<HTMLButtonElement>("eb-smaller").disabled = erase.busy || !o || erase.idx <= 0;
   $<HTMLButtonElement>("eb-bigger").disabled = erase.busy || !o || erase.idx >= erase.options.length - 1;
   $("eb-progress").hidden = !erase.busy;
@@ -1270,6 +1271,7 @@ function renderErase() {
 }
 
 function resetSelection() {
+  erase.stroke = null;
   erase.points = [];
   erase.labels = [];
   erase.options = [];
@@ -1298,16 +1300,16 @@ function setErase(on: boolean) {
   renderErase();
 }
 
-async function runSegment() {
+async function runSegment(refine = false) {
   const slug = slugOf();
-  if (!slug || !erase.points.length) return;
+  if (!slug || (!erase.points.length && !erase.stroke)) return;
   const req = ++erase.req;
   $("eb-title").textContent = "Seçiliyor…";
   try {
-    const r = await segmentObject(slug, { view: erase.view, points: erase.points, labels: erase.labels });
+    const r = await segmentObject(slug, { view: erase.view, points: erase.points, labels: erase.labels, stroke: erase.stroke });
     if (req !== erase.req || !erase.on) return;
-    // a refining click keeps the granularity the user chose; the first click takes the "whole object"
-    const keep = erase.idx >= 0 && erase.points.length > 1 && r.options.length === erase.options.length;
+    // a refining click keeps the granularity the user chose; a new stroke / first click takes the "whole object"
+    const keep = refine && erase.idx >= 0 && r.options.length === erase.options.length;
     erase.options = r.options;
     erase.idx = keep ? Math.min(erase.idx, r.options.length - 1) : r.best;
   } catch (e) {
@@ -1322,8 +1324,11 @@ $("eb-clear").onclick = () => { resetSelection(); renderErase(); };
 $("eb-smaller").onclick = () => { erase.idx = Math.max(0, erase.idx - 1); renderErase(); };
 $("eb-bigger").onclick = () => { erase.idx = Math.min(erase.options.length - 1, erase.idx + 1); renderErase(); };
 document.querySelectorAll<HTMLButtonElement>("#eb-mode button").forEach((b) => (b.onclick = () => { erase.label = Number(b.dataset.l); renderErase(); }));
+// a press that does not move is a click (refines the selection); a drag is a pen stroke: drawn around the object
+// or scribbled over it, a new stroke starts a new selection
+let pen: { id: number; pts: number[][]; sx: number; sy: number; moved: boolean } | null = null;
 $("stage").addEventListener("pointerdown", (e) => {
-  if (!erase.on || erase.busy || e.button !== 0) return;
+  if (!erase.on || erase.busy || (e.pointerType === "mouse" && e.button !== 0)) return;
   if (stage.photoIndex !== erase.view) {  // another photo: start over there
     erase.view = stage.photoIndex;
     resetSelection();
@@ -1331,11 +1336,66 @@ $("stage").addEventListener("pointerdown", (e) => {
   const px = stage.photoPixel(e);
   if (!px) return;
   e.preventDefault();
-  erase.points.push([Math.round(px.x), Math.round(px.y)]);
-  erase.labels.push(e.altKey ? 0 : erase.label);
-  renderErase();
-  void runSegment();
+  pen = { id: e.pointerId, pts: [[px.x, px.y]], sx: e.clientX, sy: e.clientY, moved: false };
+  $("stage").setPointerCapture?.(e.pointerId);
 });
+$("stage").addEventListener("pointermove", (e) => {
+  if (!pen || e.pointerId !== pen.id) return;
+  if (!pen.moved && Math.hypot(e.clientX - pen.sx, e.clientY - pen.sy) < 8) return;
+  pen.moved = true;
+  const px = stage.photoPixel(e) ?? clampPixel(e);
+  if (px) pen.pts.push([px.x, px.y]);
+  drawStroke(pen.pts, true);
+});
+const endPen = (e: PointerEvent) => {
+  if (!pen || e.pointerId !== pen.id) return;
+  const p = pen;
+  pen = null;
+  if (p.moved && p.pts.length > 3) {
+    resetSelection();
+    erase.stroke = simplify(p.pts).map(([x, y]) => [Math.round(x), Math.round(y)]);
+    renderErase();
+    void runSegment(false);
+  } else {
+    const [x, y] = p.pts[0];
+    erase.points.push([Math.round(x), Math.round(y)]);
+    erase.labels.push(e.altKey ? 0 : erase.label);
+    renderErase();
+    void runSegment(erase.points.length + (erase.stroke ? 1 : 0) > 1);
+  }
+};
+$("stage").addEventListener("pointerup", endPen);
+$("stage").addEventListener("pointercancel", (e) => { if (pen && e.pointerId === pen.id) { pen = null; renderErase(); } });
+
+/** Pointer outside the photo while drawing: the nearest photo pixel (a ring may pass the photo's edge). */
+function clampPixel(e: PointerEvent): { x: number; y: number } | null {
+  const p = stage.room?.meta.photos[stage.photoIndex];
+  if (!p) return null;
+  const r = stage.renderer.domElement.getBoundingClientRect();
+  const u = Math.min(Math.max((e.clientX - r.left) / r.width, 0), 0.9999);
+  const v = Math.min(Math.max((e.clientY - r.top) / r.height, 0), 0.9999);
+  return { x: u * p.width, y: v * p.height };
+}
+
+/** Drop points closer than ~4 px to the previous one (a fast hand sends many). */
+function simplify(pts: number[][]): number[][] {
+  const out = [pts[0]];
+  for (const q of pts.slice(1)) {
+    const l = out[out.length - 1];
+    if (Math.hypot(q[0] - l[0], q[1] - l[1]) >= 4) out.push(q);
+  }
+  return out.slice(0, 1500);
+}
+
+function drawStroke(pts: number[][] | null, show: boolean) {
+  const svg = $("erase-draw");
+  const p = stage.room?.meta.photos[erase.view];
+  svg.style.display = !pts || !show || !p ? "none" : "";  // an <svg> ignores .hidden
+  if (!pts || !p) return;
+  svg.setAttribute("viewBox", `0 0 ${p.width} ${p.height}`);
+  $("erase-line").setAttribute("points", pts.map(([x, y]) => `${x.toFixed(0)},${y.toFixed(0)}`).join(" "));
+  placeEraseOverlay();
+}
 new ResizeObserver(() => { if (erase.on) placeEraseOverlay(); }).observe($("stage"));
 
 /** Friendly progress text from the server's log lines. */
@@ -1357,7 +1417,7 @@ $("eb-go").onclick = async () => {
   $("eb-sub").textContent = "Eşya bütün fotoğraflarda bulunuyor…";
   const view = erase.view;
   try {
-    const jid = (await removeObject(slug, { view, points: erase.points, labels: erase.labels, option: erase.idx })).job;
+    const jid = (await removeObject(slug, { view, points: erase.points, labels: erase.labels, stroke: erase.stroke, option: erase.idx })).job;
     const t0 = Date.now();
     let st = await editJob(jid);
     while (st.status === "queued" || st.status === "running") {

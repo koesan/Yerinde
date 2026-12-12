@@ -2,7 +2,8 @@
 
 The user clicks the object in one photo. Everything after that is geometry, not guessing:
 
-1. select:   SAM 2.1 (hiera-small, Apache-2.0) turns the click(s) into a mask in that photo.
+1. select:   SAM 2.1 (hiera-large on the GPU, hiera-small on the CPU; Apache-2.0) turns the click(s) or a
+             pen stroke (drawn around the object, or scribbled over it) into a mask in that photo.
 2. volume:   the mask's depth pixels give the object's front surface in room coordinates; the room's
              solid-space voxels around it that project into the mask (and lie behind that surface) are
              the candidate volume.
@@ -28,16 +29,23 @@ originals kept in edits/orig/.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-SAM_ID = "facebook/sam2.1-hiera-small"
+SAM_IDS = {"large": "facebook/sam2.1-hiera-large", "small": "facebook/sam2.1-hiera-small"}
+# hiera-large finds whole objects from one click far more often (an armchair rather than its cushion, a TV with its
+# frame) at ~1.4 GB and ~1.5 s for a new photo; later clicks on the same photo reuse its image embedding (cached).
+SAM_GPU = os.environ.get("ODA3D_SAM", "large")
+SAM_CPU = "small"   # the CPU fallback (a room build owns the GPU) stays quick
 FLOOR_Y = 0.05          # m: points below are the floor (as in occupancy.py)
 WALL_KEEP = 0.10        # m: voxels this close to a wall plane are the wall, never the object
 VIS_TOL = 0.07          # m: depth agreement for "this photo sees that point"
@@ -45,27 +53,51 @@ CARVE_MARGIN = 0.08     # m: a photo carves a voxel only if it sees at least thi
 SHADOW_M = 0.12         # m: contact shadow / dust ring around the footprint that is erased too
 MAX_THICK = 1.4         # m: deepest an object may reach behind its visible surface
 
-_sam = None
+_sam: dict = {}           # name -> [processor, model, device]
+_emb: OrderedDict = OrderedDict()  # (name, device, image key) -> image embeddings (a few photos)
 _sam_lock = threading.Lock()
 
 
 # ------------------------------------------------------------------ SAM
 
-def _sam_model(device: str):
-    global _sam
+def _sam_model(name: str, device: str):
     from transformers import Sam2Model, Sam2Processor
 
-    if _sam is None:
-        _sam = [Sam2Processor.from_pretrained(SAM_ID), Sam2Model.from_pretrained(SAM_ID).eval(), "cpu"]
-    if _sam[2] != device:
-        _sam[1].to(device)
-        _sam[2] = device
-    return _sam
+    if name not in _sam:
+        sid = SAM_IDS.get(name, SAM_IDS["small"])
+        _sam[name] = [Sam2Processor.from_pretrained(sid), Sam2Model.from_pretrained(sid).eval(), "cpu"]
+    if _sam[name][2] != device:
+        _sam[name][1].to(device)
+        _sam[name][2] = device
+        for k in [k for k in _emb if k[0] == name]:
+            del _emb[k]
+    return _sam[name]
+
+
+_last_use = [0.0]
+SAM_IDLE_S = 60.0    # a 4 GB GPU is shared with room builds and local 3D generation: give it back when idle
+
+
+def _idle_watch() -> None:
+    while True:
+        time.sleep(10)
+        if _sam and time.time() - _last_use[0] > SAM_IDLE_S:
+            with _sam_lock:
+                if time.time() - _last_use[0] > SAM_IDLE_S:
+                    _unload_locked()
+
+
+threading.Thread(target=_idle_watch, daemon=True, name="sam-idle").start()
 
 
 def unload() -> None:
-    global _sam
-    _sam = None
+    with _sam_lock:
+        _unload_locked()
+
+
+def _unload_locked() -> None:
+    _sam.clear()
+    _emb.clear()
     try:
         import torch
 
@@ -75,16 +107,19 @@ def unload() -> None:
 
 
 def sam_masks(img: np.ndarray, points: list, labels: list, box: list | None = None,
-              device: str | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """img RGB uint8; points [[x, y], ...] (photo pixels); labels 1 = object, 0 = not.
+              device: str | None = None, key=None) -> tuple[np.ndarray, np.ndarray]:
+    """img RGB uint8; points [[x, y], ...] (photo pixels); labels 1 = object, 0 = not; box [x0, y0, x1, y1].
+    key: identifies the image (e.g. its path + mtime) so its embedding is computed once for many prompts.
     -> masks bool [3, H, W] (fine -> coarse), predicted IoU scores [3]."""
     import torch
     from PIL import Image
 
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
+    name = SAM_GPU if device == "cuda" else SAM_CPU
     with _sam_lock:
-        proc, model, dev = _sam_model(device)
+        _last_use[0] = time.time()
+        proc, model, dev = _sam_model(name, device)
         kw = {}
         if points:
             kw["input_points"] = [[[[float(x), float(y)] for x, y in points]]]
@@ -92,16 +127,36 @@ def sam_masks(img: np.ndarray, points: list, labels: list, box: list | None = No
         if box is not None:
             kw["input_boxes"] = [[[float(v) for v in box]]]
         inp = proc(images=Image.fromarray(img), return_tensors="pt", **kw).to(dev)
-        with torch.inference_mode():
-            try:
-                out = model(**inp, multimask_output=True)
-            except torch.OutOfMemoryError:
-                torch.cuda.empty_cache()
-                model.to("cpu")
-                _sam[2] = "cpu"
-                out = model(**inp.to("cpu"), multimask_output=True)
+        ek = (name, dev, key) if key is not None else None
+
+        def run(dev_):
+            with torch.inference_mode():
+                emb = _emb.get(ek) if ek else None
+                if emb is None:
+                    emb = model.get_image_embeddings(inp["pixel_values"])
+                    if ek:
+                        _emb[ek] = emb
+                        while len(_emb) > 4:
+                            _emb.popitem(last=False)
+                else:
+                    _emb.move_to_end(ek)
+                args = {k: v for k, v in inp.items() if k in ("input_points", "input_labels", "input_boxes")}
+                return model(image_embeddings=emb, multimask_output=True, **args)
+
+        try:
+            out = run(dev)
+        except torch.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            for k in [k for k in _emb if k[1] != "cpu"]:
+                del _emb[k]
+            model.to("cpu")
+            _sam[name][2] = dev = "cpu"
+            inp = inp.to("cpu")
+            ek = (name, "cpu", key) if key is not None else None
+            out = run("cpu")
         masks = proc.post_process_masks(out.pred_masks.cpu(), inp["original_sizes"].cpu())[0][0].numpy() > 0
         scores = out.iou_scores[0, 0].float().cpu().numpy()
+        _last_use[0] = time.time()
     order = np.argsort([m.sum() for m in masks])  # fine -> coarse
     return masks[order], scores[order]
 
@@ -168,6 +223,11 @@ class RoomData:
         if i not in self._img:
             self._img[i] = cv2.cvtColor(cv2.imread(str(self.dir / self.photos[i]["file"])), cv2.COLOR_BGR2RGB)
         return self._img[i]
+
+    def img_key(self, i: int) -> tuple:
+        """Identifies photo i's current pixels (cache key for its SAM embedding)."""
+        f = self.dir / self.photos[i]["file"]
+        return str(f), f.stat().st_mtime_ns
 
     def depth(self, i: int) -> np.ndarray:
         if i not in self._dep:
@@ -274,28 +334,158 @@ def _load_occ(r: RoomData, orig: bool = False) -> np.ndarray:
 
 # ------------------------------------------------------------------ selection
 
-def segment(room_dir: Path, view: int, points: list, labels: list) -> dict:
-    """Interactive step: the click(s) -> up to 3 nested masks (fine -> coarse) with a 3D size each, and
-    which one is the most likely "whole object"."""
+def stroke_prompt(stroke: list, shape: tuple) -> dict | None:
+    """A pen stroke on the photo -> SAM prompt.
+    Closed (drawn around the object: the ends meet, or it encloses a real area): its box, and the selection is
+    kept inside the drawn region. Open (scribbled over the object): points along it, all "object"."""
+    if not stroke or len(stroke) < 3:
+        return None
+    H, W = shape[:2]
+    P = np.clip(np.asarray(stroke, np.float32), [0, 0], [W - 1, H - 1]).astype(np.float32)
+    seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+    length = float(seg.sum())
+    if length < 8:
+        return None
+    x0, y0 = P.min(0)
+    x1, y1 = P.max(0)
+    span = float(max(x1 - x0, y1 - y0, 1.0))
+    gap = float(np.linalg.norm(P[0] - P[-1]))
+    area = abs(cv2.contourArea(P.reshape(-1, 1, 2)))
+    closed = gap < 0.35 * span or (gap < 0.6 * span and area > 0.25 * (x1 - x0) * (y1 - y0))
+    if closed:
+        region = np.zeros((H, W), np.uint8)
+        cv2.fillPoly(region, [np.round(P).astype(np.int32)], 1)
+        return {"mode": "lasso", "box": [float(x0), float(y0), float(x1), float(y1)], "region": region > 0,
+                "points": [], "labels": []}
+    # open: evenly spaced points along the scribble (SAM wants a handful, not hundreds)
+    cum = np.r_[0, np.cumsum(seg)]
+    t = np.linspace(0, length, min(8, max(2, int(length / 40) + 1)))
+    pts = np.stack([np.interp(t, cum, P[:, 0]), np.interp(t, cum, P[:, 1])], 1)
+    return {"mode": "scribble", "box": None, "region": None, "points": pts.round().tolist(), "labels": [1] * len(pts)}
+
+
+def _lasso_cues(r: "RoomData", view: int, region: np.ndarray) -> tuple[list, list]:
+    """Inside a drawn ring, what stands in front (nearer than the far surfaces, not the floor) is the object;
+    the far surfaces (wall, curtain behind it) and the floor are not. -> SAM points, labels."""
+    W, H = r.size(view)
+    Wp, Hp = r.size(view, "photo")
+    reg = cv2.resize(region.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
+    d = r.depth(view)
+    ok = reg & (d > 0.05)
+    if ok.sum() < 50:
+        return [], []
+    floor = _floorish(r, view)
+    far = float(np.percentile(d[ok & ~floor], 85)) if (ok & ~floor).sum() > 50 else float(np.percentile(d[ok], 85))
+    near = ok & ~floor & (d < far - np.maximum(0.15, 0.08 * far))
+    bg = ok & ~near
+    sx, sy = Wp / W, Hp / H
+    pts, lab = [], []
+    nu = cv2.morphologyEx(near.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n, cc, st, _ = cv2.connectedComponentsWithStats(nu, 8)
+    if n > 1:
+        k = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+        if st[k, cv2.CC_STAT_AREA] > 0.02 * ok.sum():
+            comp = (cc == k).astype(np.uint8)
+            dist = cv2.distanceTransform(comp, cv2.DIST_L2, 5)
+            for _ in range(3):  # well inside the object, spread out
+                y, x = np.unravel_index(np.argmax(dist), dist.shape)
+                if dist[y, x] < 2:
+                    break
+                pts.append([(x + 0.5) * sx, (y + 0.5) * sy])
+                lab.append(1)
+                cv2.circle(dist, (int(x), int(y)), int(max(6, dist[y, x] * 2.5)), 0, -1)
+    if pts:
+        bdist = cv2.distanceTransform(bg.astype(np.uint8), cv2.DIST_L2, 5)
+        for _ in range(2):
+            y, x = np.unravel_index(np.argmax(bdist), bdist.shape)
+            if bdist[y, x] < 3:
+                break
+            pts.append([(x + 0.5) * sx, (y + 0.5) * sy])
+            lab.append(0)
+            cv2.circle(bdist, (int(x), int(y)), int(max(8, bdist[y, x] * 2)), 0, -1)
+    return pts, lab
+
+
+def segment(room_dir: Path, view: int, points: list, labels: list, stroke: list | None = None,
+            device: str | None = None) -> dict:
+    """Interactive step: click(s) and/or a pen stroke -> up to 3 nested masks (fine -> coarse) with a 3D size each,
+    and which one is the most likely "whole object"."""
     r = RoomData(room_dir)
     img = r.img(view)
-    masks, scores = sam_masks(img, points, labels)
+    sp = stroke_prompt(stroke, img.shape) if stroke else None
+    pts, lab = list(points or []), list(labels or [])
+    box, region = None, None
+    if sp:
+        pts, lab = sp["points"] + pts, sp["labels"] + lab
+        box, region = sp["box"], sp["region"]
+    if not pts and box is None:
+        raise ValueError("Eşyaya tıkla ya da etrafını çiz")
+    key = r.img_key(view)
+    masks, scores = sam_masks(img, pts, lab, box=box, device=device, key=key)
+    masks, scores = list(masks), list(scores)
+    if region is not None:
+        # a loose ring makes a loose box, and SAM may answer with the wall behind: ask again with the depth's
+        # cues (what stands in front = object, far surfaces / floor = not), with and without the box
+        cp, cl = _lasso_cues(r, view, region)
+        if cp:
+            for bx in (box, None):
+                mm, ss = sam_masks(img, cp + pts, cl + lab, box=bx, device=device, key=key)
+                masks += list(mm)
+                scores += list(ss)
+    keep_pts = [p for p, l in zip(pts, lab) if l]
+    if region is not None:
+        # only what was circled (plus a small margin for a hand-drawn line that cuts the object's edge)
+        pad = max(5, int(0.012 * max(img.shape[:2])))
+        allowed = cv2.dilate(region.astype(np.uint8), np.ones((2 * pad + 1, 2 * pad + 1), np.uint8)) > 0
+        masks = [m & allowed for m in masks]
+        ru = region.astype(np.uint8)
+        line = (ru > 0) & (cv2.erode(ru, np.ones((3, 3), np.uint8)) == 0)
+        line_band = cv2.dilate(line.astype(np.uint8), np.ones((4 * pad + 1, 4 * pad + 1), np.uint8)) > 0
+        cy, cx = np.nonzero(region)
+        keep_pts += [[float(np.median(cx)), float(np.median(cy))]] if len(cx) else []
     out = []
     for m, s in zip(masks, scores):
-        m = clean_mask(m, [p for p, l in zip(points, labels) if l])
+        m = clean_mask(m, keep_pts)
+        if region is not None:
+            m &= allowed
         info = _mask_info(r, view, m)
-        out.append({"mask": m, "score": float(s), "outline": _outline_score(r, view, m), **info})
+        o = {"mask": m, "score": float(s), "outline": _outline_score(r, view, m), **info}
+        if region is not None:  # drawn around it: the object fills a good part of the circled area
+            o["fill"] = float(m.sum()) / max(int(region.sum()), 1)
+            # ... and lies inside the line: a background piece (wall, curtain, floor) runs up to the line and is
+            # cut there, so a large share of its outline follows the drawn line
+            mu = m.astype(np.uint8)
+            edge = (mu > 0) & (cv2.erode(mu, np.ones((3, 3), np.uint8)) == 0)
+            o["cut"] = float(line_band[edge].mean()) if edge.any() else 1.0
+        out.append(o)
     # the whole object: a real object's outline is where the depth jumps to what is behind it (or where it
     # stands on the floor); a part's outline (a cushion) runs over a continuous surface. SAM's own
     # confidence breaks ties. Floor- or wall-like options are never the default.
+    def rank(o):
+        if o["floor"] >= 0.25 or o["wall"] >= 0.35 or not o["mask"].any():
+            return -1.0
+        sc = o["outline"] ** 2 * (0.35 + o["score"])
+        if "fill" in o:
+            sc *= min(1.0, o["fill"] / 0.15) ** 0.5 * (1.0 - o["cut"]) ** 2
+        return sc
+
+    if len(out) > 3:  # several prompt sets: the best candidate and its nearest finer / coarser alternatives
+        uniq = []
+        for o in sorted(out, key=rank, reverse=True):
+            if all(_iou(o["mask"], u["mask"]) < 0.92 for u in uniq):
+                uniq.append(o)
+        top = uniq[0]
+        area = lambda o: int(o["mask"].sum())  # noqa: E731
+        finer = [o for o in uniq[1:] if area(o) < area(top)]
+        coarser = [o for o in uniq[1:] if area(o) >= area(top)]
+        out = sorted(([max(finer, key=rank)] if finer else []) + [top] + ([max(coarser, key=rank)] if coarser else []), key=area)
+        scores = [o["score"] for o in out]
     best, bs = int(np.argmax(scores)), -1.0
     for k, o in enumerate(out):
-        if o["floor"] >= 0.25 or o["wall"] >= 0.35:
-            continue
-        sc = o["outline"] ** 2 * (0.35 + o["score"])
+        sc = rank(o)
         if sc > bs:
             best, bs = k, sc
-    return {"options": out, "best": best}
+    return {"options": out, "best": best, "mode": sp["mode"] if sp else "click"}
 
 
 def _outline_score(r: RoomData, i: int, m: np.ndarray) -> float:
@@ -911,8 +1101,34 @@ def _fill(r: RoomData, i: int, R: np.ndarray, kind: np.ndarray, mosaics: dict) -
         done &= ~bad
     rest = R & ~done
     if rest.any():
-        img = _lama_fill(img, rest)
+        img = _photo_fill(img, rest)
     return img
+
+
+def _photo_fill(img: np.ndarray, hole: np.ndarray, log=print) -> np.ndarray:
+    """What the plane mosaics did not cover: Moebius (removal-trained diffusion, ~7 dB closer to hidden real
+    surfaces than LaMa here, see moebius.py), LaMa when it cannot run. ODA3D_FILL=lama keeps LaMa only."""
+    if os.environ.get("ODA3D_FILL", "moebius") != "lama":
+        try:
+            return _moebius_fill(img, hole, log)
+        except Exception as exc:  # no network on first use, out of GPU memory, ...
+            log(f"[edit] Moebius kullanılamadı ({str(exc)[:120]}), LaMa ile dolduruluyor")
+    return _lama_fill(img, hole)
+
+
+def _moebius_fill(img: np.ndarray, hole: np.ndarray, log=print) -> np.ndarray:
+    """Moebius on a crop around the hole: it works at 512 px, so the crop keeps half the hole size as context
+    on each side (the hole stays large in its view) instead of LaMa's wide window."""
+    from . import moebius
+
+    ys, xs = np.nonzero(hole)
+    H, W = hole.shape
+    m = int(max(64, 0.5 * max(np.ptp(ys) + 1, np.ptp(xs) + 1)))
+    y0, y1 = max(0, ys.min() - m), min(H, ys.max() + m + 1)
+    x0, x1 = max(0, xs.min() - m), min(W, xs.max() + m + 1)
+    out = img.copy()
+    out[y0:y1, x0:x1] = moebius.inpaint(img[y0:y1, x0:x1], hole[y0:y1, x0:x1], log=log)
+    return out
 
 
 def _lama_fill(img: np.ndarray, hole: np.ndarray) -> np.ndarray:
@@ -948,14 +1164,14 @@ def _blend_edges(new: np.ndarray, old: np.ndarray, R: np.ndarray, real: np.ndarr
 
 
 def remove_object(room_dir: Path, view: int, points: list, labels: list, option: int | None = None,
-                  log=print) -> dict:
+                  log=print, stroke: list | None = None) -> dict:
     t0 = time.time()
     r = RoomData(room_dir)
     if "occupancy" not in r.meta:
         raise ValueError("Bu odada katı alan haritası yok; oda yeniden işlenmeli")
     occ = _load_occ(r)
     # 1. the mask in the clicked photo
-    seg = segment(room_dir, view, points, labels)
+    seg = segment(room_dir, view, points, labels, stroke=stroke)
     k = seg["best"] if option is None else int(np.clip(option, 0, len(seg["options"]) - 1))
     m0 = seg["options"][k]["mask"]
     log(f"[edit] selection in photo {view}: {m0.mean():.1%} of the photo, about {seg['options'][k]['size_cm']} cm")
@@ -1010,6 +1226,7 @@ def remove_object(room_dir: Path, view: int, points: list, labels: list, option:
     depths, kinds = {}, {}
     for i, R in sorted(removal.items()):
         depths[i], kinds[i] = _new_depth(r, i, R, occ_new, Vset)
+    unload()  # SAM is done; the fills (LaMa, Moebius ~2 GB) need the GPU memory
     mosaics = {}
     for k in range(1, 6):
         holes = {}
@@ -1053,11 +1270,13 @@ def remove_object(room_dir: Path, view: int, points: list, labels: list, option:
         (_, _), (a, b), _ = cv2.minAreaRect(Cv[:, [0, 2]].astype(np.float32))
         w, dd = sorted([a + r.vox, b + r.vox], reverse=True)
         size = [round(w * 100), round(float(Cv[:, 1].max() + r.vox / 2) * 100), round(dd * 100)]
-    rec = {"id": eid, "view": view, "points": points, "labels": labels, "option": k, "created": time.time(),
+    rec = {"id": eid, "view": view, "points": points, "labels": labels, "stroke": stroke, "option": k, "created": time.time(),
            "voxels": int(len(V)), "size_cm": size, "photos": prev,
            "center": [round(float(x), 3) for x in r.centers(V).mean(0)] if len(V) else None}
     r.meta.setdefault("edits", []).append(rec)
     _apply_room(r)
+    if "oda3d.moebius" in sys.modules:
+        sys.modules["oda3d.moebius"].unload()
     log(f"[edit] removed in {time.time() - t0:.0f}s")
     return rec
 

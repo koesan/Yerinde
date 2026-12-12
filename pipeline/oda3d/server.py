@@ -96,6 +96,7 @@ class Worker:
             job["status"] = "running"
             job["started"] = time.time()
             try:
+                _release_sam()
                 with (self._gpu_lock if self._gpu_lock is not None else nullcontext()):
                     try:
                         from .photoroom import PhotoRoomConfig, build_photo_room
@@ -145,6 +146,17 @@ class Worker:
                     shutil.rmtree(Path(job["files"][0]).parent, ignore_errors=True)
                 if self._build_waiting is not None and self.q.empty():
                     self._build_waiting.clear()
+
+
+def _release_sam() -> None:
+    """The object-selection model leaves the GPU before a big GPU job (it reloads on the next click)."""
+    try:
+        import sys
+
+        if "oda3d.edit" in sys.modules:
+            sys.modules["oda3d.edit"].unload()
+    except Exception:
+        pass
 
 
 def _free_gpu() -> None:
@@ -417,16 +429,18 @@ def create_app():
             raise HTTPException(404, "Unknown room")
         return room
 
-    def _points(payload: dict) -> tuple[int, list, list]:
+    def _points(payload: dict) -> tuple[int, list, list, list | None]:
+        """view, click points + labels (1 object / 0 not), optional pen stroke [[x, y], ...] (photo pixels)."""
         try:
             view = int(payload.get("view", 0))
             pts = [[float(x), float(y)] for x, y in payload.get("points", [])][:12]
             labels = [int(bool(v)) for v in payload.get("labels", [1] * len(pts))][:len(pts)]
+            stroke = [[float(x), float(y)] for x, y in payload.get("stroke") or []][:2000] or None
         except (TypeError, ValueError):
-            raise HTTPException(400, "points must be [[x, y], ...]")
-        if not pts or not any(labels):
-            raise HTTPException(400, "Kaldırılacak eşyaya en az bir kez tıkla")
-        return view, pts, labels
+            raise HTTPException(400, "points/stroke must be [[x, y], ...]")
+        if stroke is None and (not pts or not any(labels)):
+            raise HTTPException(400, "Kaldırılacak eşyaya tıkla ya da etrafını çiz")
+        return view, pts, labels, stroke
 
     def _overlay_png(mask, max_side: int = 900) -> str:
         """Selection preview: tinted fill + white outline, transparent elsewhere (data URL)."""
@@ -451,7 +465,7 @@ def create_app():
         from . import edit
 
         room = _room_dir(slug)
-        view, pts, labels = _points(payload)
+        view, pts, labels, stroke = _points(payload)
         meta = json.loads((room / "room.json").read_text())
         if not 0 <= view < len(meta["photos"]):
             raise HTTPException(400, "Unknown photo")
@@ -462,31 +476,22 @@ def create_app():
 
             if got and torch.cuda.is_available():
                 dev = "cuda"
-            seg = edit.segment(room, view, pts, labels) if dev == "cuda" else _segment_cpu(edit, room, view, pts, labels)
+            try:
+                seg = edit.segment(room, view, pts, labels, stroke=stroke, device=dev)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
         finally:
             if got:
                 gpu_lock.release()
-        return {"best": seg["best"], "options": [
+        return {"best": seg["best"], "mode": seg["mode"], "options": [
             {"overlay": _overlay_png(o["mask"]), "score": round(o["score"], 3), "size_cm": o["size_cm"],
              "floor": round(o["floor"], 2), "wall": round(o["wall"], 2)} for o in seg["options"]]}
-
-    def _segment_cpu(edit, room, view, pts, labels):
-        orig = edit.sam_masks
-
-        def cpu(*a, **k):
-            k["device"] = "cpu"
-            return orig(*a, **k)
-        edit.sam_masks = cpu
-        try:
-            return edit.segment(room, view, pts, labels)
-        finally:
-            edit.sam_masks = orig
 
     @app.post("/api/rooms/{slug}/remove")
     def remove_object(slug: str, payload: dict = Body(...)):
         """Start removing the selected object from every photo of the room (background job)."""
         room = _room_dir(slug)
-        view, pts, labels = _points(payload)
+        view, pts, labels, stroke = _points(payload)
         option = payload.get("option")
         jid = uuid.uuid4().hex[:12]
         job = {"id": jid, "room": room.name, "status": "queued", "log": [], "error": None, "result": None,
@@ -502,7 +507,7 @@ def create_app():
                     with gpu_lock:
                         job["result"] = edit.remove_object(room, view, pts, labels,
                                                            None if option is None else int(option),
-                                                           log=lambda m: job["log"].append(m))
+                                                           log=lambda m: job["log"].append(m), stroke=stroke)
                     job["status"] = "done"
                 except Exception as exc:
                     job["status"] = "error"

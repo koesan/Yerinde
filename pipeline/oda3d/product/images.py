@@ -269,6 +269,41 @@ def best_cutout(shots: list[Shot], log=print, tries: int = 3) -> Cutout | None:
     return None
 
 
+def _signature(rgba: np.ndarray) -> np.ndarray:
+    """Small, normalized grey copy of a cut-out (on white) to spot the same photo twice in a gallery."""
+    a = rgba[..., 3:4].astype(np.float32) / 255
+    g = cv2.cvtColor((rgba[..., :3] * a + 255 * (1 - a)).astype(np.uint8), cv2.COLOR_RGB2GRAY)
+    g = cv2.resize(g, (48, 48), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+    return (g - g.mean()) / (g.std() + 1e-6)
+
+
+def other_views(img_dir: Path, main_rgba: np.ndarray, log=print, limit: int = 4) -> list[np.ndarray]:
+    """Cut-outs of the other gallery photos (for texturing the sides the main photo does not show).
+    Size drawings, failed cut-outs and copies of the main photo are left out; whether a photo really shows this
+    product from another side is decided against the 3D shape (bake.py)."""
+    main_sig = _signature(main_rgba)
+    out, sigs = [], [main_sig]
+    for p in sorted(img_dir.glob("[0-9][0-9].jpg")):
+        if len(out) >= limit:
+            break
+        try:
+            rgb = np.array(Image.open(p).convert("RGB"))
+            st, info = studio_score(rgb)
+            if info["drawing"]:
+                continue
+            c = make_cutout(Shot(int(p.stem), "", p, st, st), log=lambda *_: None)
+            if c is None:
+                continue
+            sig = _signature(c.rgba)
+            if any(float(np.dot(sig, s2)) / len(sig) > 0.92 for s2 in sigs):
+                continue  # the same picture again (galleries often repeat the first one)
+            sigs.append(sig)
+            out.append(c.rgba)
+        except Exception as exc:
+            log(f"  görsel {p.name}: {exc}")
+    return out
+
+
 def bleed_rgb(rgba: np.ndarray, iterations: int = 40) -> np.ndarray:
     """Push the object's colors outwards over the transparent area (texture lookups at the silhouette edge
     then never pick the black background)."""
