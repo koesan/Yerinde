@@ -10,8 +10,8 @@ The image-to-3D model sees the main photo from +Z; the photos are projected onto
             shape well and their colours agree with the main photo (no colour variants, no other furniture)
          c. its mirror image: furniture is left-right symmetric (generated shapes are, around x = 0 to ~0.3 %),
             so the side hidden in a 3/4 photo gets the real detail of the visible side
-         d. still unseen (the back, mostly): the colour of the nearest seen surface (local material: fabric
-            stays fabric, wooden legs stay wood) plus its fine grain - not a blurred "ghost" of the front
+         d. still unseen (the back, mostly): interpolate along the mesh, using the photo's median
+            for entirely unseen pieces, without borrowing colors across disconnected surfaces
     4. islands are bled outward (no dark seams with mip-mapping)
 """
 
@@ -26,7 +26,7 @@ import open3d as o3d
 import trimesh
 from PIL import Image
 
-from .images import bleed_rgb, median_color
+from .images import bleed_rgb, matching_finish, median_color
 
 
 def load_mesh(path: Path) -> trimesh.Trimesh:
@@ -149,7 +149,7 @@ def find_view(m: trimesh.Trimesh, alpha: np.ndarray, log=print, yaws=range(-60, 
             if r:
                 cands.append((key(r, yaw, pitch), r, (yaw, pitch)))
     if not cands:
-        raise RuntimeError("şekil fotoğrafa oturtulamadı")
+        raise RuntimeError("The generated shape could not be aligned to the photo.")
     cands.sort(key=lambda c: -c[0])
     if top > 1:
         out = []
@@ -166,7 +166,7 @@ def find_view(m: trimesh.Trimesh, alpha: np.ndarray, log=print, yaws=range(-60, 
         r = score(y2, p2)
         if r and r[0] > iou + 0.003:
             (iou, R, proj), (yaw, pitch) = r, (y2, p2)
-    log(f"  fotoğraf açısı: yatay {yaw:+.0f}°, yukarıdan {pitch:.0f}°")
+    log(f"Photo angle: yaw {yaw:+.0f}°, pitch {pitch:.0f}°.")
     return R, proj, iou, (yaw, pitch)
 
 
@@ -283,34 +283,31 @@ def _extra_view(m, rgba, P, N, color, conf, main: _View, log, k: int):
         both = seen & (w > 0.6)
         if both.sum() > 0.03 * len(P):
             # shared surface: the colours there confirm the camera direction, so a looser silhouette fit is fine
-            # exposure: per-channel gain on the overlap, then the colour difference that is left
-            g = np.clip(np.median(color[both], 0) / np.maximum(np.median(col[both], 0), 1), 0.7, 1.4)
-            d = float(np.median(np.abs(_lab(col[both] * g) - _lab(color[both]))[:, 1:].sum(1)))
-            ok = d < 14
+            delta = np.median(np.abs(_lab(col[both]) - _lab(color[both])), axis=0)
+            d = float(np.linalg.norm(delta[1:]))
+            ok = delta[0] < 24 and d < 16
+            g = np.clip(np.median(color[both]) / max(np.median(col[both]), 1), 0.88, 1.12)
         elif iou < 0.80 or iou < main.iou - 0.08:
             continue  # nothing shared to confirm the direction with: only a tight silhouette fit counts
-        else:  # a side the main photo does not show: the product's overall colour must agree
-            g = np.clip(np.median(color[seen], 0) / np.maximum(np.median(col[w > 0.6], 0), 1), 0.7, 1.4) \
-                if (w > 0.6).sum() > 100 else np.ones(3)
-            d = float(np.abs(_lab(np.median(col[w > 0.6], 0, keepdims=True) * g) - _lab(np.median(color[seen], 0, keepdims=True)))[0, 1:].sum()) \
-                if (w > 0.6).sum() > 100 else 99.0
-            ok = d < 10
+        else:  # Photo-level finish already matches. With no overlap, do not infer an exposure gain.
+            g, d, ok = 1.0, 0.0, (w > 0.6).sum() > 100
         new = float((w > 0.6)[~seen].mean()) if (~seen).any() else 0.0
         if ok and new > 0.02 and (best is None or iou > best[0].iou):
-            v.gain = g.astype(np.float32)
+            v.gain = np.float32(g)
             best = (v, d, new)
     if best is None:
-        log(f"  görsel {k}: başka bir açı olarak kullanılmadı (uymadı ya da yeni bir yüz göstermiyor)")
+        log(f"Photo {k} did not align or did not show a new surface.")
         return None
     v, d, new = best
-    log(f"  görsel {k}: {v.deg[0]:+.0f}° açıdan ek görüntü (örtüşme %{v.iou * 100:.0f}, yüzeyin %{new * 100:.0f}'i yeni)")
+    log(f"Photo {k}: extra view at {v.deg[0]:+.0f}° ({v.iou:.0%} overlap, {new:.0%} new surface).")
     return v
 
 
-def _harmonic(m: trimesh.Trimesh, col: np.ndarray, conf: np.ndarray) -> np.ndarray:
+def _harmonic(m: trimesh.Trimesh, col: np.ndarray, conf: np.ndarray, fallback: np.ndarray) -> np.ndarray:
     """Smooth colours over the mesh: vertices seen well keep theirs, the rest are the harmonic interpolation
     (each vertex the mean of its neighbours), i.e. the smoothest blend of the colours around the unseen part."""
     import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
     from scipy.sparse.linalg import spsolve
 
     n = len(m.vertices)
@@ -318,14 +315,15 @@ def _harmonic(m: trimesh.Trimesh, col: np.ndarray, conf: np.ndarray) -> np.ndarr
     A = sp.coo_matrix((np.ones(len(e) * 2), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])), shape=(n, n)).tocsr()
     deg = np.asarray(A.sum(1)).ravel()
     fixed = conf > 0.5
-    if fixed.sum() < 10 or fixed.all():
-        return col
-    free = np.nonzero(~fixed)[0]
+    out = np.broadcast_to(fallback, col.shape).copy()
+    out[fixed] = col[fixed]
+    _, component = connected_components(A, directed=False)
+    free = np.flatnonzero(~fixed & np.isin(component, component[fixed]))
+    if not len(free):
+        return out
     L = (sp.diags(deg) - A).tocsr()
     Lff = L[free][:, free]
     Lfx = L[free][:, np.nonzero(fixed)[0]]
-    Lff = Lff + sp.diags(np.where(deg[free] == 0, 1.0, 0.0))  # isolated vertices
-    out = col.copy()
     rhs = -Lfx @ col[fixed]
     out[free] = np.column_stack([spsolve(Lff.tocsc(), rhs[:, k]) for k in range(3)])
     return out
@@ -338,15 +336,17 @@ def bake_from_photo(raw_glb: Path, rgba: np.ndarray, out_glb: Path, faces: int =
     m = clean_simplify(load_mesh(raw_glb), faces)
     R, proj, iou, view = find_view(m, rgba[..., 3], log)
     main = _View(m, rgba, R, proj, iou, view)
-    log(f"  fotoğraf şekle oturtuldu (örtüşme %{iou * 100:.0f})")
+    log(f"Aligned the photo to the shape ({iou:.0%} overlap).")
     V, VN, F, uvs, ty, tx, P, N, vmap, fidx, bary = _texels(m, tex)
     views, used = [(main, 1.0)], []
     col0, w0 = main.look(P, N)
     for k, e in enumerate(extra or [], 1):
+        if not matching_finish(rgba, e):
+            continue
         try:
             v = _extra_view(m, e, P, N, col0, w0, main, log, k)
         except Exception as exc:  # one bad gallery photo never spoils the texture
-            log(f"  görsel {k}: atlandı ({exc})")
+            log(f"Skipped photo {k}: {exc}")
             continue
         if v is not None:
             views.append((v, 0.9))
@@ -358,9 +358,13 @@ def bake_from_photo(raw_glb: Path, rgba: np.ndarray, out_glb: Path, faces: int =
         acc = np.zeros((len(P_), 3), np.float64)
         ws = np.zeros(len(P_))
         conf = np.zeros(len(P_))
-        for v, k in views:
-            c, w = v.look(P_, N_)
-            w = w * k
+        primary_color, primary_weight = main.look(P_, N_)
+        for index, (v, k) in enumerate(views):
+            if index == 0:
+                c, w = primary_color, primary_weight
+            else:
+                c, w = v.look(P_, N_)
+                w = w * k * (1 - np.clip(primary_weight / 0.6, 0, 1))
             acc += c * (w ** 2)[:, None]
             ws += w ** 2
             conf = np.maximum(conf, w)
@@ -381,22 +385,12 @@ def bake_from_photo(raw_glb: Path, rgba: np.ndarray, out_glb: Path, faces: int =
     color, conf, mir = paint(P, N)
     mirrored = float((mir > 0.3).mean())
     if cx is not None:
-        log(f"  simetri: yüzeyin %{mirrored * 100:.0f}'i görünen yandan aynalandı")
-    # unseen parts: the smooth blend of the colours around them (on the mesh), plus a little fine grain
+        log(f"Mirrored {mirrored:.0%} of the surface from the visible side.")
+    # Fill unseen areas along the mesh, never by borrowing grain across nearby disconnected parts.
     vcol, vconf, _ = paint(m.vertices, m.vertex_normals)
-    vfill = _harmonic(m, vcol, vconf)
+    vfill = _harmonic(m, vcol, vconf, median_color(rgba))
     tri = vmap[F[fidx]]  # texel -> original mesh vertices
-    smooth = (vfill[tri] * bary[..., None]).sum(1)
-    seen = conf > 0.5
-    if seen.sum() > 100 and (~seen).any():
-        from scipy.spatial import cKDTree
-
-        grain = np.clip(color[seen] - smooth[seen], -10, 10)
-        _, j = cKDTree(P[seen]).query(P[~seen])
-        fill = smooth.copy()
-        fill[~seen] += 0.5 * grain[j]
-    else:
-        fill = smooth
+    fill = (vfill[tri] * bary[..., None]).sum(1)
     color = conf[:, None] * color + (1 - conf[:, None]) * fill
     atlas = np.zeros((tex, tex, 4), np.uint8)
     atlas[ty, tx, :3] = np.clip(color, 0, 255).astype(np.uint8)
@@ -412,5 +406,5 @@ def bake_from_photo(raw_glb: Path, rgba: np.ndarray, out_glb: Path, faces: int =
             "extra_views": used, "mirrored": round(mirrored, 3),
             "seen_fraction": round(float((w0 > 0.3).mean()), 3), "covered_fraction": round(float((conf > 0.5).mean()), 3),
             "seconds": round(time.time() - t0, 1)}
-    log(f"  doku hazır: {len(F)} üçgen, {tex}px, gerçek görüntüden %{info['covered_fraction'] * 100:.0f}, {info['seconds']} sn")
+    log(f"Texture ready: {len(F)} triangles, {tex}px, {info['covered_fraction']:.0%} photo coverage, {info['seconds']}s.")
     return info

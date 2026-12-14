@@ -22,8 +22,12 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
 import shutil
+import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,7 +59,8 @@ class GenInput:
 
 class Generator:
     name = "base"
-    kind = "free"   # retailer | api | free
+    kind = "free"
+    timeout_s: float | None = None  # Whole-call deadline for remote Gradio providers.
 
     def available(self, inp: GenInput) -> bool:
         return True
@@ -67,7 +72,7 @@ class Generator:
 # ------------------------------------------------------------------ retailer
 
 class RetailerGLB(Generator):
-    name, kind = "Satıcının 3D modeli", "retailer"
+    name, kind = "Retailer GLB", "retailer"
 
     def available(self, inp):
         return bool(inp.model_url)
@@ -76,7 +81,9 @@ class RetailerGLB(Generator):
         from .fetch import get_bytes
 
         t = time.time()
-        data = get_bytes(inp.model_url, referer=inp.referer)
+        data = get_bytes(inp.model_url, referer=inp.referer, timeout=12)
+        if len(data) < 20 or data[:4] != b"glTF":
+            raise ValueError("The retailer did not return a valid GLB.")
         out = inp.work / "raw.glb"
         out.write_bytes(data)
         return GenResult(out, True, self.name, time.time() - t)
@@ -90,14 +97,15 @@ def _hf_token() -> str | None:
 
 def _quota_msg(exc: Exception) -> bool:
     s = str(exc).lower()
-    return any(k in s for k in ("quota", "zerogpu", "gpu duration", "exceeded", "too many requests", "429"))
+    return any(k in s for k in ("quota", "gpu duration", "too many requests", "429"))
 
 
 class HFSpaceShape(Generator):
     kind = "free"
 
-    def __init__(self, space: str, label: str, mv: bool = False, steps: int = 30):
+    def __init__(self, space: str, label: str, timeout_s: float, mv: bool = False, steps: int = 30):
         self.space, self.name, self.mv, self.steps = space, label, mv, steps
+        self.timeout_s = timeout_s
 
     def generate(self, inp, log=print):
         from gradio_client import Client, handle_file
@@ -119,7 +127,7 @@ class HFSpaceShape(Generator):
         f = res[0]
         path = f.get("value") if isinstance(f, dict) else f
         if not path or not Path(path).exists():
-            raise RuntimeError(f"{self.space}: model dosyası dönmedi")
+            raise RuntimeError(f"{self.space} returned no model file.")
         out = inp.work / "raw.glb"
         shutil.copy(path, out)
         return GenResult(out, False, self.name, time.time() - t)
@@ -187,7 +195,7 @@ def glb_webp_to_png(path: Path) -> int:
 class TrellisSpace(Generator):
     """Microsoft TRELLIS.2 (MIT) on its official ZeroGPU Space: shape AND PBR texture from one photo, the best
     free option (a ZeroGPU quota per IP / HF account applies; a free HF_TOKEN raises it)."""
-    name, kind = "TRELLIS.2 (ücretsiz, dokulu)", "free"
+    name, kind, timeout_s = "TRELLIS.2", "free", 40
     space = "microsoft/TRELLIS.2"
 
     def generate(self, inp, log=print):
@@ -200,7 +208,7 @@ class TrellisSpace(Generator):
         im = np.array(Image.open(inp.cutout_png).convert("RGBA")).astype(np.float32) / 255
         ys, xs = np.nonzero(im[..., 3] > 0.8)
         if not len(xs):
-            raise RuntimeError("ürün görseli boş")
+            raise RuntimeError("The product cutout is empty.")
         cx, cy = (xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2
         r = max(xs.max() - xs.min(), ys.max() - ys.min()) / 2 + 2
         pad = int(r) + 4
@@ -223,11 +231,11 @@ class TrellisSpace(Generator):
             raise
         path = res.get("value") if isinstance(res, dict) else res
         if not path or not Path(path).exists():
-            raise RuntimeError("TRELLIS.2: model dosyası dönmedi")
+            raise RuntimeError("TRELLIS.2 returned no model file.")
         out = inp.work / "raw.glb"
         shutil.copy(path, out)
         if glb_webp_to_png(out):
-            log("  dokular PNG'ye çevrildi")
+            log("Converted model textures to PNG.")
         # glTF is +Y up (the Space shows the model upright in a glTF viewer); which way it faces is found in
         # normalize.orient (free yaw), as for every generated shape
         return GenResult(out, True, self.name, time.time() - t)
@@ -236,7 +244,7 @@ class TrellisSpace(Generator):
 class ColabWorker(Generator):
     """Our own Colab notebook (notebooks/oda3d_product_colab.ipynb): Hunyuan3D-2.1 shape on a free T4,
     reachable through the Gradio share link it prints. Set ODA3D_COLAB_URL to that link."""
-    name, kind = "Colab GPU (ücretsiz)", "colab"
+    name, kind, timeout_s = "Colab GPU", "colab", 45
 
     def available(self, inp):
         return bool(os.environ.get("ODA3D_COLAB_URL"))
@@ -281,27 +289,25 @@ def local_available() -> bool:
 class LocalHunyuan(Generator):
     """Hunyuan3D-2mini turbo on this computer's GPU (no quota). Runs in a child process under the GPU lock
     (shared with room builds), so its GPU memory is returned completely afterwards."""
-    name, kind = "Yerel GPU: Hunyuan3D-2mini (ücretsiz)", "local"
+    name, kind = "Hunyuan3D-2mini (local GPU)", "local"
 
     def available(self, inp):
         return os.environ.get("ODA3D_LOCAL_3D", "1") != "0" and local_available()
 
     def generate(self, inp, log=print):
-        import subprocess
-        import sys
         from contextlib import nullcontext
 
         t = time.time()
         out = inp.work / "raw.glb"
         with (inp.gpu_lock if inp.gpu_lock is not None else nullcontext()):
             if not local_weights_cached():
-                log("  yerel 3D modeli ilk kez indiriliyor (~2.9 GB, bir kere)")
-            log("  yerel GPU'da şekil üretiliyor (Hunyuan3D-2mini turbo)")
+                log("Downloading the local 3D model for the first time (about 2.9 GB).")
+            log("Generating a shape with Hunyuan3D-2mini on the local GPU.")
             r = subprocess.run([sys.executable, "-m", "oda3d.product.local_gen", str(inp.cutout_png), str(out)],
                                capture_output=True, text=True, timeout=1800,
                                cwd=str(Path(__file__).resolve().parents[2]))
         if r.returncode != 0 or not out.exists():
-            raise RuntimeError((r.stderr or r.stdout).strip().splitlines()[-1] if (r.stderr or r.stdout) else "yerel üretim başarısız")
+            raise RuntimeError((r.stderr or r.stdout).strip().splitlines()[-1] if (r.stderr or r.stdout) else "Local generation failed.")
         return GenResult(out, False, self.name, time.time() - t)
 
 
@@ -337,7 +343,7 @@ def _poll(fn, timeout_s=600, every=3.0, log=print, label=""):
             log(f"  {label}: {value}")
             last = value
         time.sleep(every)
-    raise TimeoutError(f"{label}: zaman aşımı")
+    raise TimeoutError(f"{label} timed out.")
 
 
 class TripoAPI(Generator):
@@ -435,7 +441,7 @@ class FalAPI(Generator):
         mesh = res.get("model_mesh") or res.get("model_glb") or res.get("glb") or {}
         url = mesh.get("url") if isinstance(mesh, dict) else mesh
         if not url:
-            raise RuntimeError(f"fal.ai: GLB yok ({list(res)[:6]})")
+            raise RuntimeError(f"fal.ai returned no GLB ({list(res)[:6]}).")
         return GenResult(_download(url, inp.work / "raw.glb"), True, self.name, time.time() - t)
 
 
@@ -446,16 +452,20 @@ PROVIDERS: list[Generator] = [
     TripoAPI(), MeshyAPI(), FalAPI(),
     ColabWorker(),
     TrellisSpace(),
-    HFSpaceShape("tencent/Hunyuan3D-2.1", "Hunyuan3D-2.1 (ücretsiz)", steps=30),
-    HFSpaceShape("tencent/Hunyuan3D-2mv", "Hunyuan3D-2mv turbo (ücretsiz)", mv=True, steps=5),
+    HFSpaceShape("tencent/Hunyuan3D-2.1", "Hunyuan3D-2.1", timeout_s=40, steps=30),
+    HFSpaceShape("tencent/Hunyuan3D-2mv", "Hunyuan3D-2mv turbo", timeout_s=18, mv=True, steps=5),
     LocalHunyuan(),
 ]
 
 
+def provider_order() -> list[str]:
+    return [k.strip() for k in os.environ.get("ODA3D_GEN_ORDER", "retailer,api,colab,free,local").split(",")
+            if k.strip()]
+
+
 def ordered(inp: GenInput) -> list[Generator]:
-    order = [k.strip() for k in os.environ.get("ODA3D_GEN_ORDER", "retailer,api,colab,free,local").split(",") if k.strip()]
     out = []
-    for kind in order:
+    for kind in provider_order():
         out += [g for g in PROVIDERS if g.kind == kind and g.available(inp)]
     return out
 
@@ -471,23 +481,58 @@ def status() -> dict:
             "order": [g.name for g in ordered(dummy) if g.kind != "retailer"]}
 
 
-def generate(inp: GenInput, log=print) -> GenResult:
+def _run_bounded(g: Generator, inp: GenInput, log) -> GenResult:
+    """Bound Gradio setup, queue, inference and download, even if its client threads stall."""
+    timeout = g.timeout_s
+    if timeout is None:
+        return g.generate(inp, log=log)
+    with tempfile.TemporaryDirectory(prefix="provider-", dir=inp.work.resolve()) as temp:
+        work = Path(temp)
+        cmd = [sys.executable, "-m", "oda3d.product.gradio_worker", g.name, str(inp.cutout_png.resolve()), temp]
+        try:
+            proc = subprocess.run(cmd, timeout=timeout, capture_output=True, encoding="utf-8", errors="replace",
+                                  cwd=Path(__file__).resolve().parents[2])
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"{g.name} timed out after {timeout:g}s.") from exc
+        result_file = work / "result.json"
+        if not result_file.exists():
+            raise RuntimeError(f"{g.name} worker exited with code {proc.returncode}.")
+        result = json.loads(result_file.read_text(encoding="utf-8"))
+        for line in result["log"]:
+            log(line)
+        if result.get("quota"):
+            raise QuotaError(result["error"])
+        if result.get("error"):
+            raise RuntimeError(result["error"])
+        out = inp.work / "raw.glb"
+        shutil.move(work / "raw.glb", out)
+        return GenResult(out, result["textured"], g.name, result["seconds"])
+
+
+def generate(inp: GenInput, log=print, on_provider=None, validate=None) -> GenResult:
     errors = []
     quota = False
     for g in ordered(inp):
-        log(f"  3D: {g.name} deneniyor")
+        if g.kind != "retailer" and inp.model_url and not inp.cutout_png.is_file():
+            continue
+        if on_provider:
+            on_provider(g)
+        log(f"Trying 3D provider: {g.name}.")
         try:
-            return g.generate(inp, log=log)
+            result = _run_bounded(g, inp, log)
+            if validate is not None:
+                validate(result)
+            return result
         except QuotaError as exc:
             quota = True
-            errors.append(f"{g.name}: GPU kotası doldu")
-            log(f"  {g.name}: ücretsiz GPU kotası doldu ({str(exc)[:120]})")
+            errors.append(f"{g.name}: GPU quota reached")
+            log(f"{g.name} reached its GPU quota ({str(exc)[:120]}).")
         except Exception as exc:
             errors.append(f"{g.name}: {str(exc)[:160]}")
-            log(f"  {g.name} başarısız: {str(exc)[:200]}")
+            log(f"{g.name} failed: {str(exc)[:200]}")
     if quota:
         raise QuotaError("; ".join(errors))
-    raise RuntimeError("3D model üretilemedi: " + "; ".join(errors))
+    raise RuntimeError("; ".join(errors) or "No 3D providers are available.")
 
 
 def thumb_png(rgba: np.ndarray, out: Path, size: int = 768) -> Path:

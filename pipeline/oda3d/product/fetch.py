@@ -23,7 +23,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-ACCEPT_LANGUAGE = "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"
+ACCEPT_LANGUAGE_TR = "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"
+ACCEPT_LANGUAGE_EN = "en-US,en;q=0.9"
+ACCEPT_LANGUAGE = ACCEPT_LANGUAGE_TR
+
+
+def _language_for(site: str) -> str:
+    if site.endswith(".tr") or site in {"trendyol.com", "hepsiburada.com"}:
+        return ACCEPT_LANGUAGE_TR
+    return ACCEPT_LANGUAGE_EN
 MIN_GAP_S = (2.0, 4.5)        # pause between two requests to the same site (random in this range)
 CACHE_TTL_S = 30 * 60
 
@@ -84,7 +92,7 @@ def http_session(site: str):
         s = _sessions.get(site)
         if s is None:
             s = requests.Session(impersonate="chrome", timeout=25)
-            s.headers.update({"Accept-Language": ACCEPT_LANGUAGE})
+            s.headers.update({"Accept-Language": _language_for(site)})
             _sessions[site] = s
         return s
 
@@ -126,11 +134,12 @@ def get_bytes(url: str, referer: str | None = None, timeout: float = 25) -> byte
     return r.content
 
 
-def get_json(url: str, referer: str | None = None, headers: dict | None = None):
+def get_json(url: str, referer: str | None = None, headers: dict | None = None, timeout: float = 25):
     s = http_session(site_of(referer or url))
-    r = s.get(url, headers={"Referer": referer or url, "Accept": "application/json", **(headers or {})})
+    r = s.get(url, headers={"Referer": referer or url, "Accept": "application/json", **(headers or {})},
+              timeout=timeout)
     r.raise_for_status()
-    return r.json()
+    return None if r.status_code == 204 else r.json()
 
 
 # ------------------------------------------------------------------ real browser (JavaScript checks)
@@ -156,17 +165,32 @@ def fetch_browser(url: str, log=print, timeout_s: float = 45) -> Page:
     try:
         from patchright.sync_api import sync_playwright
     except ImportError as exc:  # pragma: no cover
-        raise FetchBlocked("Bu site JavaScript doğrulaması istiyor; tarayıcı bileşeni (patchright) kurulu değil.") from exc
+        raise FetchBlocked("The retailer requires browser verification, but the browser component is not installed.") from exc
     site = site_of(url)
     _pace(site)
     headful = os.environ.get("ODA3D_BROWSER_HEADFUL") == "1"
     w, h = random.choice(VIEWPORTS)
+    lang_header = _language_for(site)
+    is_tr = lang_header.startswith("tr")
+    locale = "tr-TR" if is_tr else "en-US"
+    tz = "Europe/Istanbul" if is_tr else "America/New_York"
     with _browser_lock, sync_playwright() as pw:  # one browser at a time keeps memory low
-        ctx = pw.chromium.launch_persistent_context(
-            str(_profile_dir()), headless=not headful, locale="tr-TR", timezone_id="Europe/Istanbul",
+        launch_kwargs = dict(
+            headless=not headful, locale=locale, timezone_id=tz,
             viewport={"width": w, "height": h - 110}, screen={"width": w, "height": h},
-            extra_http_headers={"Accept-Language": ACCEPT_LANGUAGE}, args=["--lang=tr-TR"],
+            extra_http_headers={"Accept-Language": lang_header}, args=[f"--lang={locale}"],
         )
+        ctx = None
+        last_exc = None
+        for channel in (None, "chrome", "msedge"):
+            try:
+                opts = {**launch_kwargs, **({"channel": channel} if channel else {})}
+                ctx = pw.chromium.launch_persistent_context(str(_profile_dir()), **opts)
+                break
+            except Exception as exc:
+                last_exc = exc
+        if ctx is None:
+            raise FetchBlocked(f"Browser fallback unavailable: {last_exc}") from last_exc
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.set_default_timeout(timeout_s * 1000)
@@ -193,7 +217,7 @@ def fetch_browser(url: str, log=print, timeout_s: float = 45) -> Page:
                     continue
                 cont = page.locator("text=/Alışverişe devam|Continue shopping/i")
                 if len(html) < 20000 and cont.count():  # Amazon "continue shopping" interstitial: a click
-                    log("  'Alışverişe devam et' sayfası: tıklanıyor")
+                    log("Opening the product page from the retailer's continue-shopping screen.")
                     cont.first.click(delay=random.randint(60, 160))
                     page.wait_for_load_state("domcontentloaded")
                     continue
@@ -208,8 +232,8 @@ def fetch_browser(url: str, log=print, timeout_s: float = 45) -> Page:
                     html = page.content()
                     return Page(url=page.url, html=html, via="browser", status=status)
                 if _CAPTCHA.search(html):
-                    raise FetchBlocked("Site robot doğrulaması (CAPTCHA) istiyor.")
-            raise FetchBlocked("Site sayfayı otomatik ziyarete açmadı (zaman aşımı).")
+                    raise FetchBlocked("The retailer requires a CAPTCHA.")
+            raise FetchBlocked("The retailer did not open the product page before the browser timed out.")
         finally:
             ctx.close()
 
@@ -223,14 +247,14 @@ def fetch(url: str, log=print, use_browser: bool = True) -> Page:
     page = None
     try:
         page = fetch_http(url)
-        log(f"  sayfa indirildi (HTTP {page.status}, {len(page.html) // 1024} KB)")
+        log(f"Downloaded product page (HTTP {page.status}, {len(page.html) // 1024} KB).")
     except Exception as exc:
-        log(f"  HTTP isteği başarısız: {exc}")
+        log(f"Product page request failed: {exc}")
     if page is None or looks_blocked(page.status, page.html):
         if not use_browser:
-            raise FetchBlocked("Site otomatik isteği kabul etmedi.")
-        log("  site JavaScript doğrulaması istiyor: gerçek tarayıcı ile açılıyor")
+            raise FetchBlocked("The retailer did not accept the page request.")
+        log("Opening the product page in the browser.")
         page = fetch_browser(url, log=log)
-        log(f"  tarayıcı ile alındı ({len(page.html) // 1024} KB)")
+        log(f"Downloaded product page in the browser ({len(page.html) // 1024} KB).")
     _cache[url] = (now, page)
     return page

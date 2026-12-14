@@ -24,13 +24,38 @@ def _load(path: Path) -> trimesh.Scene:
     s = trimesh.load(path, force="scene")
     # e.g. a Draco-compressed retailer GLB without the decoder: placeholder zeros instead of a shape
     if not s.geometry or float(np.max(s.extents)) < 1e-6:
-        raise ValueError(f"3D model okunamadı (boş geometri): {Path(path).name}")
+        raise ValueError(f"3D model has no readable geometry: {Path(path).name}")
     return s
 
 
 def _verts(scene: trimesh.Scene) -> np.ndarray:
     g = scene.to_geometry()
     return np.asarray(g.vertices)
+
+
+def validate_geometry(path: Path, *, seating: bool, generated: bool) -> None:
+    """Reject unreadable assets and obvious slabs before publishing generated seating."""
+    scene = _load(path)
+    if not np.all(np.isfinite(scene.bounds)) or min(scene.extents) <= 1e-6:
+        raise ValueError("The 3D model has invalid or flat geometry.")
+    if not generated or not seating:
+        return
+    mesh = scene.to_geometry()
+    vertices = np.asarray(mesh.vertices)
+    lo, hi = mesh.bounds
+    ext = hi - lo
+    normalized = (vertices - lo) / ext
+    end_planes = (normalized[:, [0, 2]] < .008) | (normalized[:, [0, 2]] > .992)
+    if np.any(end_planes.mean(axis=0) > .98):
+        raise ValueError("The generated seating looks like an extruded silhouette, not a 3D model.")
+    # A rectilinear blob occupies almost the entire footprint even high above the seat.
+    # Use two sections so an individual arm, rail or cushion cannot veto a model.
+    for level in (.60, .78):
+        lines = trimesh.intersections.mesh_plane(mesh, [0, 1, 0], [0, lo[1] + level * ext[1], 0])
+        points = lines.reshape(-1, 3)[:, [0, 2]].astype(np.float32)
+        if len(points) < 3 or cv2.contourArea(cv2.convexHull(points)) / (ext[0] * ext[2]) < .90:
+            return
+    raise ValueError("The generated seating looks solid above the seat and was not promoted.")
 
 
 def _rot_y(deg: float) -> np.ndarray:

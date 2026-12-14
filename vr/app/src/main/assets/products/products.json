@@ -1,0 +1,130 @@
+{
+  "products": [
+    {
+      "id": "koltuk-3lu",
+      "name": "3'lü Koltuk",
+      "category": "Koltuk",
+      "price_try": 18999,
+      "model": "koltuk-3lu.glb",
+      "size_m": [
+        2.101,
+        0.844,
+        0.926
+      ],
+      "placement": "floor",
+      "source": "sample"
+    },
+    {
+      "id": "berjer",
+      "name": "Berjer",
+      "category": "Koltuk",
+      "price_try": 7499,
+      "model": "berjer.glb",
+      "size_m": [
+        0.861,
+        0.86,
+        0.843
+      ],
+      "placement": "floor",
+      "source": "sample"
+    },
+    {
+      "id": "orta-sehpa",
+      "name": "Orta Sehpa",
+      "category": "Sehpa",
+      "price_try": 3299,
+      "model": "orta-sehpa.glb",
+      "size_m": [
+        1.1,
+        0.42,
+        0.6
+      ],
+      "placement": "floor",
+      "source": "sample"
+    },
+    {
+      "id": "lambader",
+      "name": "Lambader",
+      "category": "Aydınlatma",
+      "price_try": 1899,
+      "model": "lambader.glb",
+      "size_m": [
+        0.442,
+        1.62,
+        0.442
+      ],
+      "placement": "floor",
+      "source": "sample"
+    },
+    {
+      "id": "kitaplik",
+      "name": "Kitaplık",
+      "category": "Depolama",
+      "price_try": 4599,
+      "model": "kitaplik.glb",
+      "size_m": [
+        0.8,
+        1.8,
+        0.3
+      ],
+      "placement": "floor",
+      "source": "sample"
+    },
+    {
+      "id": "sandalye",
+      "name": "Ahşap Sandalye",
+      "category": "Sandalye",
+      "price_try": 1499,
+      "model": "sandalye.glb",
+      "size_m": [
+        0.44,
+        0.94,
+        0.445
+      ],
+      "placement": "floor",
+      "source": "sample"
+    },
+    {
+      "id": "masa-lambasi",
+      "name": "Masa Lambası",
+      "category": "Aydınlatma",
+      "price_try": 899,
+      "model": "masa-lambasi.glb",
+      "size_m": [
+        0.302,
+        0.48,
+        0.302
+      ],
+      "placement": "surface",
+      "source": "sample"
+    },
+    {
+      "id": "saksi-bitki",
+      "name": "Saksı Bitki",
+      "category": "Dekorasyon",
+      "price_try": 649,
+      "model": "saksi-bitki.glb",
+      "size_m": [
+        0.516,
+        0.584,
+        0.459
+      ],
+      "placement": "surface",
+      "source": "sample"
+    },
+    {
+      "id": "vazo",
+      "name": "Seramik Vazo",
+      "category": "Dekorasyon",
+      "price_try": 399,
+      "model": "vazo.glb",
+      "size_m": [
+        0.14,
+        0.3,
+        0.14
+      ],
+      "placement": "surface",
+      "source": "sample"
+    }
+  ]
+}

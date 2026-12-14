@@ -14,7 +14,7 @@ Endpoints
     /photorooms/<slug>/...        room files (room.json, photos, depth, room.glb)
 
   Products from a shop link (oda3d/product):
-    POST /api/products/from-url   {url, size_cm?} -> {job}; product usable in seconds (stand-in model),
+    POST /api/products/from-url   {url, size_cm?} -> {job}; a category preview is usable while 3D runs,
                                   the true-to-scale 3D model follows in the background
     POST /api/products/from-page  {url, html} -> {job} (the "Oda3D'ye ekle" bookmark: page sent by the browser)
     GET  /api/products            products made from links
@@ -23,7 +23,7 @@ Endpoints
     POST /api/products/{id}/regenerate   try the 3D model again
     DELETE /api/products/{id}
     GET/POST /api/products/providers     3D providers status / save API keys (HF_TOKEN, TRIPO_API_KEY, ...)
-    /userproducts/<id>/...        product files (model.glb, proxy.glb, images/thumb.jpg)
+    /userproducts/<id>/...        product files (model.glb, preview.glb, images/thumb.jpg)
     /                             built web app (web/dist), if present
 """
 
@@ -544,7 +544,7 @@ def create_app():
     def _valid_url(url: str) -> str:
         url = (url or "").strip()
         if not re.match(r"^(https?://)?[\w.-]+\.[a-z]{2,}(/|$)", url, re.I) or len(url) > 2000:
-            raise HTTPException(400, "Geçerli bir ürün linki gir (https://...)")
+            raise HTTPException(400, "Enter a valid product link beginning with https://.")
         return url
 
     @app.post("/api/products/from-url")
@@ -559,7 +559,7 @@ def create_app():
         url = _valid_url(payload.get("url", ""))
         html = payload.get("html") or ""
         if len(html) < 1000 or len(html) > 30_000_000:
-            raise HTTPException(400, "Sayfa içeriği eksik")
+            raise HTTPException(400, "Product page content is missing or too large.")
         job = products.submit_page(url, html)
         return {"job": job["id"], "app": "/?product_job=" + job["id"]}
 

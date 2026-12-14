@@ -322,7 +322,11 @@ GLB/USDZ (most large retailers have them) or a scan/image-to-3D service; keep re
 
 ### Products from a shop link (`pipeline/oda3d/product/`)
 Paste a product link into **Linkten ürün ekle** (Trendyol, Hepsiburada, Amazon, IKEA tested; other shops through
-schema.org/OpenGraph). Two stages:
+schema.org/OpenGraph). Product links are normalized before fetching. IKEA's locale-specific Rotera lookup
+checks the exact item number; variants may have different model availability. Product and job responses
+include a `variants` array when a page exposes finish options. Each entry has a `name`, `group`, and
+`selected` flag, plus the retailer `url`, `sku`, `swatch_url`, and `color_hex` when available. The PICO
+app imports the selected option's exact SKU and swaps it at the existing pose after loading succeeds.
 
 1. **Fast (~3–20 s): usable right away.** The page is read like a browser would (`fetch.py`: Chrome TLS fingerprint
    over HTTP; a real headless Chromium with human pacing only when a site shows a JavaScript check; one page per
@@ -330,18 +334,22 @@ schema.org/OpenGraph). Two stages:
    **outer** size (TR/EN, mm/cm/m/inch fractions, `55D x 60G x 84Y`, skips seat/package/opened-bed blocks).
    `images.py` picks the best product shot (plain background, not cropped, no size drawing; pasted-on-white room
    photos are un-framed first), cuts it out with BiRefNet (GPU ~0.6 s when free, CPU ~12 s) and keeps the main
-   object. `proxy.py` extrudes the silhouette to the real W×H×D: it appears in the room at once, following the
-   pointer until you click.
-2. **3D model (background, one at a time).** `generators.py` tries, in order: the shop's own GLB (IKEA, exact
-   size) → paid APIs if a key is set (Tripo, Meshy, fal.ai) → our Colab worker → free Hugging Face Spaces
+   object. `proxy.py` extrudes the silhouette to the real W×H×D. With the default provider order, a retailer GLB
+   is downloaded and sized here directly, without photo segmentation or the generation queue.
+2. **3D model (background).** If needed, `generators.py` tries paid APIs when configured (Tripo, Meshy, fal.ai),
+   then our Colab worker, free Hugging Face Spaces
    ([TRELLIS.2](https://github.com/microsoft/TRELLIS.2), MIT: shape **and** PBR texture; then Hunyuan3D-2.1, 2mv)
-   → this computer's GPU (Hunyuan3D-2mini turbo, child process under the GPU lock). A provider whose free quota is
-   used up is skipped. Shape-only providers get their texture from `bake.py`: the main photo is registered by
-   silhouette, other gallery photos of the product that show new sides are added when their pose and colours agree
-   (a colour variant is rejected), a mirror-symmetric shape copies the seen side to the hidden one, and what is still
-   unseen is a smooth (harmonic) blend of the seen colours with the fabric grain kept. `normalize.py` turns it upright, faces it +Z (footprint
-   rectangle + the shop's width/depth ratio), stands it on y = 0 and scales it to the exact size. The app swaps the
-   stand-in for the model in place.
+   → this computer's GPU (Hunyuan3D-2mini turbo, child process under the GPU lock). Gradio calls have per-attempt
+   deadlines (Colab 45 s, TRELLIS.2 40 s, Hunyuan3D-2.1 40 s, Hunyuan3D-2mv 18 s), including the remote queue
+   and download. A timeout or quota error advances to the next provider. A separate CPU worker textures
+   shape-only results in `bake.py`: sRGB studio photos supply the base color. The primary photo takes
+   precedence; other views must match both its lightness and chroma before filling gaps. Unseen
+   surfaces are filled along the mesh, with the primary photo's median as a fallback for entirely
+   unseen pieces. `normalize.py` turns the model upright, faces it +Z (footprint
+   rectangle + the shop's width/depth ratio), stands it on y = 0 and scales it to the exact size. The web app swaps
+   in the final model in place. The PICO app places the preview if full 3D is still pending after a short grace
+   period; importing the same link later uses the completed model if available. Regenerate previously
+   cached photo-baked models to apply the updated texture recipe.
 
 Missing sizes are completed from the model's proportions, or typical sizes of the category when that gives
 nonsense (marked in the card, editable: **G / D / Y** → *Uygula* rescales both models in < 1 s).

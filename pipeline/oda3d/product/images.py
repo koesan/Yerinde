@@ -18,7 +18,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageCms, ImageOps
 
 from .fetch import get_bytes
 
@@ -48,19 +48,36 @@ def download_gallery(urls: list[str], out_dir: Path, referer: str, log=print) ->
         try:
             data = get_bytes(u, referer=referer)
             im = Image.open(io.BytesIO(data))
-            im.load()
+            im = ImageOps.exif_transpose(im)
             if min(im.size) < 200:
                 return None
             p = out_dir / f"{i:02d}.jpg"
-            Image.fromarray(trim_frame(np.array(im.convert("RGB")))).save(p, quality=92)
+            Image.fromarray(trim_frame(np.array(srgb_image(im)))).save(p, quality=94, subsampling=0)
             return i, u, p
         except Exception as exc:
-            log(f"  görsel alınamadı ({u[:60]}…): {exc}")
+            log(f"Could not download photo {i + 1}: {exc}")
             return None
 
     with ThreadPoolExecutor(6) as ex:  # a browser loads a gallery in parallel too
         got = [r for r in ex.map(get, list(enumerate(urls[:MAX_IMAGES]))) if r]
+    if got:
+        current = {p for _, _, p in got}
+        for stale in out_dir.glob("[0-9][0-9].jpg"):
+            if stale not in current:
+                stale.unlink()
     return sorted(got)
+
+
+def srgb_image(image: Image.Image) -> Image.Image:
+    """Convert tagged photos into the sRGB space required by glTF base-color textures."""
+    profile = image.info.get("icc_profile")
+    if profile:
+        try:
+            return ImageCms.profileToProfile(
+                image, io.BytesIO(profile), ImageCms.createProfile("sRGB"), outputMode="RGB")
+        except (ImageCms.PyCMSError, OSError, ValueError):
+            pass
+    return image.convert("RGB")
 
 
 def trim_frame(rgb: np.ndarray, tol: int = 14) -> np.ndarray:
@@ -172,7 +189,7 @@ def _birefnet(rgb: np.ndarray) -> np.ndarray:
     return np.array(out)
 
 
-def _flood_mask(rgb: np.ndarray, tol: int = 12) -> np.ndarray | None:
+def _flood_mask(rgb: np.ndarray, tol: int = 12) -> np.ndarray:
     """Plain studio background: flood fill from the border (instant, crisp)."""
     h, w = rgb.shape[:2]
     m = np.zeros((h + 2, w + 2), np.uint8)
@@ -207,12 +224,12 @@ def mask_quality(alpha: np.ndarray) -> tuple[bool, str]:
     fg = alpha > 127
     area = fg.mean()
     if area < 0.03:
-        return False, "nesne çok küçük"
+        return False, "the object is too small"
     if area > 0.92:
-        return False, "arka plan ayrılamadı"
+        return False, "the background could not be separated"
     edge = np.concatenate([fg[0], fg[-1], fg[:, 0], fg[:, -1]]).mean()
     if edge > 0.18:
-        return False, "ürün kadrajdan taşıyor"
+        return False, "the product touches the edge of the photo"
     return True, ""
 
 
@@ -228,17 +245,17 @@ def make_cutout(shot: Shot, log=print) -> Cutout | None:
     rgb = np.array(Image.open(shot.path).convert("RGB"))
     method = None
     alpha = None
-    if shot.studio > 0.97:
-        alpha = _flood_mask(rgb)
-        ok, _ = mask_quality(alpha) if alpha is not None else (False, "")
-        method = "düz fon" if ok else None
+    if shot.studio >= 0.94:
+        # A nearly uniform studio border may still have a few JPEG or shadow pixels.
+        alpha = keep_main_object(_flood_mask(rgb))
+        if mask_quality(alpha)[0]:
+            method = "studio background"
     if method is None:
-        alpha = _birefnet(rgb)
+        alpha = keep_main_object(_birefnet(rgb))
         method = "BiRefNet"
-    alpha = keep_main_object(alpha)
     ok, why = mask_quality(alpha)
     if not ok:
-        log(f"  görsel {shot.index + 1}: {why}")
+        log(f"Photo {shot.index + 1}: {why}.")
         return None
     ys, xs = np.nonzero(alpha > 127)
     x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
@@ -250,12 +267,19 @@ def make_cutout(shot: Shot, log=print) -> Cutout | None:
     ix0, iy0 = max(0, sx0), max(0, sy0)
     ix1, iy1 = min(rgb.shape[1], sx0 + side), min(rgb.shape[0], sy0 + side)
     canvas[iy0 - sy0:iy1 - sy0, ix0 - sx0:ix1 - sx0] = src[iy0:iy1, ix0:ix1]
-    canvas[canvas[..., 3] == 0, :3] = 0
     if side > 1024:
-        canvas = cv2.resize(canvas, (1024, 1024), interpolation=cv2.INTER_AREA)
+        # Resize coverage and foreground color separately; never mix the white background into
+        # an edge texel on dark material.
+        alpha_f = canvas[..., 3].astype(np.float32) / 255
+        coverage = cv2.resize(alpha_f, (1024, 1024), interpolation=cv2.INTER_AREA)
+        foreground = cv2.resize(canvas[..., :3] * alpha_f[..., None],
+                                (1024, 1024), interpolation=cv2.INTER_AREA)
+        canvas = np.dstack((foreground / np.maximum(coverage[..., None], 1e-6), coverage * 255))
+        canvas = np.rint(canvas).clip(0, 255).astype(np.uint8)
         f = 1024 / side
     else:
         f = 1.0
+    canvas[canvas[..., 3] == 0, :3] = 0
     bbox = (int((x0 - sx0) * f), int((y0 - sy0) * f), int((x1 - sx0) * f), int((y1 - sy0) * f))
     return Cutout(shot, canvas, bbox, method)
 
@@ -264,7 +288,7 @@ def best_cutout(shots: list[Shot], log=print, tries: int = 3) -> Cutout | None:
     for s in shots[:tries]:
         c = make_cutout(s, log=log)
         if c is not None:
-            log(f"  seçilen görsel: {s.index + 1}. ({c.method}, stüdyo puanı {s.studio:.2f})")
+            log(f"Selected photo {s.index + 1} ({c.method}, studio score {s.studio:.2f}).")
             return c
     return None
 
@@ -289,10 +313,13 @@ def other_views(img_dir: Path, main_rgba: np.ndarray, log=print, limit: int = 4)
         try:
             rgb = np.array(Image.open(p).convert("RGB"))
             st, info = studio_score(rgb)
-            if info["drawing"]:
+            if info["drawing"] or st < 0.94:
                 continue
             c = make_cutout(Shot(int(p.stem), "", p, st, st), log=lambda *_: None)
             if c is None:
+                continue
+            if not matching_finish(main_rgba, c.rgba):
+                log(f"Skipped photo {p.name}: its finish differs from the primary product photo.")
                 continue
             sig = _signature(c.rgba)
             if any(float(np.dot(sig, s2)) / len(sig) > 0.92 for s2 in sigs):
@@ -300,8 +327,25 @@ def other_views(img_dir: Path, main_rgba: np.ndarray, log=print, limit: int = 4)
             sigs.append(sig)
             out.append(c.rgba)
         except Exception as exc:
-            log(f"  görsel {p.name}: {exc}")
+            log(f"Skipped photo {p.name}: {exc}")
     return out
+
+
+def matching_finish(reference: np.ndarray, candidate: np.ndarray) -> bool:
+    """Compare opaque foreground Lab, including lightness, before any exposure correction."""
+    def profile(rgba):
+        sample = rgba[..., :3][cv2.erode(rgba[..., 3], np.ones((5, 5), np.uint8)) > 224]
+        if len(sample) < 64:
+            return None
+        sample = sample[::max(1, len(sample) // 8192)]
+        lab = cv2.cvtColor(sample.astype(np.float32)[None, ...] / 255, cv2.COLOR_RGB2LAB)[0]
+        return np.percentile(lab, [25, 50, 75], axis=0)
+
+    left, right = profile(reference), profile(candidate)
+    if left is None or right is None:
+        return False
+    delta = np.abs(left - right)
+    return bool(np.median(delta[:, 0]) <= 13 and np.linalg.norm(delta[1, 1:]) <= 9)
 
 
 def bleed_rgb(rgba: np.ndarray, iterations: int = 40) -> np.ndarray:

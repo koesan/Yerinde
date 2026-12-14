@@ -115,7 +115,7 @@ def test_product_ids():
     assert product_id("https://www.trendyol.com/a/b-p-863332062?merchantId=1") == "trendyol-863332062"
     assert product_id("https://www.amazon.com.tr/dp/B0H9M8V21F") == "amazon-b0h9m8v21f"
     assert product_id("https://www.ikea.com/us/en/p/poaeng-armchair-s59305928/") == "ikea-s59305928"
-    assert canonical_url("www.trendyol.com/a/b-p-1?x=2") == "https://www.trendyol.com/a/b-p-1"
+    assert canonical_url("www.trendyol.com/a/b-p-1?x=2&utm_source=share") == "https://www.trendyol.com/a/b-p-1?x=2"
 
 
 # ------------------------------------------------------------------ stand-in, texture, normalization
@@ -222,7 +222,7 @@ def test_harmonic_fill_blends_the_seen_colours():
     col[z > 0.5] = [200, 40, 40]          # seen front: red
     col[z < -0.5] = [40, 40, 200]         # seen back: blue
     conf = (np.abs(z) > 0.5).astype(float)
-    out = _harmonic(m, col, conf)
+    out = _harmonic(m, col, conf, np.array([120, 40, 120]))
     assert np.allclose(out[conf > 0], col[conf > 0])          # seen colours stay
     mid = np.abs(z) < 0.1
     assert np.all((out[mid, 0] > 60) & (out[mid, 0] < 180))   # the unseen band is a smooth blend, no holes

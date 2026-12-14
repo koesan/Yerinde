@@ -39,7 +39,7 @@ _AXIS_RE = {k: re.compile(v, re.I) for k, v in _AXIS_WORDS.items()}
 _COMBINED_KEY = re.compile(r"ürün\s*boyut|ürün\s*ölç|ölçü|boyut|ebat|dimension|size|ölçüler", re.I)
 
 _NUM = r"(\d+(?:[.,]\d+)?(?:\s+\d+/\d+)?|\d+/\d+)"
-_UNIT = r"(mm|cm|santimetre|santim|milimetre|m\b|metre|mt\b|in\b|inch|inches|\"|''|″|ft\b|feet)"
+_UNIT = r"(mm\.?|cm\.?|santimetre|santim|milimetre|m\b|metre|mt\b|in\.?(?=\s|\b|[WDHLwdhl(])|inch(?:es)?|\"|''|″|ft\.?(?=\s|\b)|feet)"
 _UNIT_RE = re.compile(_UNIT, re.I)
 _VALUE_START = re.compile(r"^\s*(?:[A-Za-zøØ⌀]{0,3}\s*[:.]?\s*)?\d")
 
@@ -103,7 +103,7 @@ def _num(s: str) -> float | None:
 
 
 def _to_m(v: float, unit: str | None, default: str = "cm") -> float:
-    u = (unit or default).lower().strip()
+    u = (unit or default).lower().strip().rstrip(".")
     if u in ("mm", "milimetre"):
         return v / 1000
     if u in ("cm", "santim", "santimetre"):
@@ -152,17 +152,19 @@ def parse_value(value: str) -> tuple[float | None, str | None]:
 
 
 _LABEL_TOKEN = r"(?:genişlik|yükseklik|derinlik|uzunluk|width|height|depth|length|en|boy|[wghdylu])"
+_POST_LABEL = rf"(?:\((?=\s*{_LABEL_TOKEN}\s*\))\s*)?({_LABEL_TOKEN})\b(?:\s*\))?"
 _TRIPLE = re.compile(
-    rf"(?:({_LABEL_TOKEN})\s*[:.]?\s*)?{_NUM}\s*{_UNIT}?\s*(?:({_LABEL_TOKEN})\b\s*)?[x×*]\s*"
-    rf"(?:({_LABEL_TOKEN})\s*[:.]?\s*)?{_NUM}\s*{_UNIT}?\s*(?:({_LABEL_TOKEN})\b\s*)?"
-    rf"(?:[x×*]\s*(?:({_LABEL_TOKEN})\s*[:.]?\s*)?{_NUM}\s*{_UNIT}?\s*(?:({_LABEL_TOKEN})\b)?)?"
+    rf"(?:({_LABEL_TOKEN})\s*[:.]?\s*)?{_NUM}\s*{_UNIT}?\s*(?:{_POST_LABEL}\s*)?[x×*]\s*"
+    rf"(?:({_LABEL_TOKEN})\s*[:.]?\s*)?{_NUM}\s*{_UNIT}?\s*(?:{_POST_LABEL}\s*)?"
+    rf"(?:[x×*]\s*(?:({_LABEL_TOKEN})\s*[:.]?\s*)?{_NUM}\s*{_UNIT}?\s*(?:{_POST_LABEL})?)?"
     rf"(?:\s*\(?\s*([a-zçğıöşü]{{1,12}}\s*[x×*]\s*[a-zçğıöşü]{{1,12}}(?:\s*[x×*]\s*[a-zçğıöşü]{{1,12}})?)\s*\)?)?",
     re.I,
 )
+_KEY_ORDER_RE = re.compile(r"\b([wdhlgy])\s*[x×*]\s*([wdhlgy])\s*[x×*]\s*([wdhlgy])\b", re.I)
 
 
-def parse_triple(text: str) -> dict | None:
-    """'80 x 40 x 75 cm (G x D x Y)', 'W 80 x D 40 x H 75 cm', '200x90' -> {'w','h','d','l': meters}."""
+def parse_triple(text: str, key_hint: str = "") -> dict | None:
+    """'80 x 40 x 75 cm (G x D x Y)', '31.5\"D x 28.5\"W x 34.5\"H', 'W 80 x D 40 x H 75 cm' -> meters."""
     for m in _TRIPLE.finditer(text):
         g = m.groups()
         nums = [g[1], g[5], g[9]]
@@ -173,14 +175,18 @@ def parse_triple(text: str) -> dict | None:
         if vals[0] is None or vals[1] is None:
             continue
         given = [u for u in units if u]
-        tail = text[m.end(): m.end() + 14]
+        tail = text[m.end(): m.end() + 18]
         tu = _UNIT_RE.match(tail.strip()) if not given else None
         unit = given[-1] if given else (tu.group(1) if tu else _guess_unit([v for v in vals if v]))
-        if not given and not tu and not re.search(r"cm|mm|ölç|boyut|ebat|dimension|size", text, re.I):
+        if not given and not tu and not re.search(r"cm|mm|in(?:ch)?|\"|ölç|boyut|ebat|dimension|size", text + " " + key_hint, re.I):
             continue  # "3 x 2" without any size context is probably not a size
         ms = [_to_m(v, unit) if v is not None else None for v in vals]
         if legend:
             labels = [p.strip() for p in re.split(r"[x×*]", legend)] + [None, None, None]
+        elif not any(labels) and key_hint:
+            km = _KEY_ORDER_RE.search(key_hint)
+            if km:
+                labels = list(km.groups())
         out: dict = {}
         for lab, v in zip(labels, ms):
             if v is None:
@@ -247,7 +253,7 @@ def from_specs(specs: list[tuple[str, str]], d: Dims | None = None) -> Dims:
         elif _COMBINED_KEY.search(k) and not _EXCLUDE.search(k):
             combined.append((k, val))
     for k, val in combined:  # after the single-axis fields: they are more trustworthy
-        t = parse_triple(val)
+        t = parse_triple(val, key_hint=k)
         if t:
             _apply(d, t, "combined", f"{k}: {val}", pair_as="footprint" if d.height is not None else None)
     return d
